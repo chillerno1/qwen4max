@@ -478,9 +478,8 @@ extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
 
 test "HostPleTable matches MLX Q4 gs=32 dequantize bit-for-bit on real 11.9 GiB shards" {
     const allocator = std.testing.allocator;
-    const home_z = getenv("HOME") orelse return;
-    var dir_buf: [4096]u8 = undefined;
-    const model_dir = try std.fmt.bufPrint(&dir_buf, "{s}/.omlx/models/Qwen4-35B-A3B-oQ4e-mtp", .{std.mem.span(home_z)});
+    const model_dir_z = getenv("QWEN4MAX_MODEL_DIR") orelse return;
+    const model_dir = std.mem.span(model_dir_z);
 
     var p1_buf: [4096]u8 = undefined;
     var p2_buf: [4096]u8 = undefined;

@@ -678,9 +678,8 @@ extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
 
 test "Qwen4 Tokenizer matches official tiktoken reference vectors bit-for-bit" {
     const allocator = std.testing.allocator;
-    const home_z = getenv("HOME") orelse return;
-    var dir_buf: [4096]u8 = undefined;
-    const model_dir = try std.fmt.bufPrint(&dir_buf, "{s}/.omlx/models/Qwen4-35B-A3B-oQ4e-mtp", .{std.mem.span(home_z)});
+    const model_dir_z = getenv("QWEN4MAX_MODEL_DIR") orelse return;
+    const model_dir = std.mem.span(model_dir_z);
     var tik_buf: [4096]u8 = undefined;
     const tik_path = try safetensors.joinPathBuf(model_dir, "tiktoken.model", &tik_buf);
     if (!safetensors.fileExists(tik_path)) return;

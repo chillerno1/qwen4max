@@ -1,5 +1,7 @@
 const std = @import("std");
+const c = std.c;
 const specs = @import("specs.zig");
+const safetensors = @import("safetensors.zig");
 
 const Arch = specs.Arch;
 
@@ -7,6 +9,23 @@ const splitmix_gamma: u64 = 0x9E3779B97F4A7C15;
 const splitmix_m1: u64 = 0xBF58476D1CE4E5B9;
 const splitmix_m2: u64 = 0x94D049BB133111EB;
 const ple_layer_prime: u64 = 10007;
+
+const PROT_READ: c_int = 0x01;
+const MAP_PRIVATE: c_int = 0x0002;
+const MAP_FAILED_ADDR: usize = std.math.maxInt(usize);
+
+extern "c" fn mmap(addr: ?*anyopaque, len: usize, prot: c_int, flags: c_int, fd: c_int, offset: i64) ?*anyopaque;
+extern "c" fn munmap(addr: *anyopaque, len: usize) c_int;
+
+inline fn bf16ToF32(h: u16) f32 {
+    return @bitCast(@as(u32, h) << 16);
+}
+
+inline fn f32ToBf16(x: f32) u16 {
+    const bits: u32 = @bitCast(x);
+    const rounding: u32 = 0x7FFF + ((bits >> 16) & 1);
+    return @intCast((bits +% rounding) >> 16);
+}
 
 fn isPrime(v: u64) bool {
     if (v < 2) return false;
@@ -45,8 +64,6 @@ pub const PleTokenHistory = struct {
 };
 
 /// Exact Qwen4-35B-A3B Per-Layer Embedding (PLE / Engram) n-gram hash table metadata.
-/// Because lookups depend ONLY on `token_ids`, CPU gathers `16 x 128` BF16 values (`4 KiB/token`)
-/// directly from host `mmap` (zero Metal buffer allocation, zero GPU wired VRAM!) overlapped with Layer 0.
 pub const PleHasher = struct {
     multipliers: [Arch.ple_ngram_size]u64,
     head_vocab_sizes: [Arch.ple_num_heads]u64,
@@ -76,7 +93,6 @@ pub const PleHasher = struct {
         }
         self.total_rows = total;
 
-        // Even shard partition matching `split_ngram_parts = 128` (exact checkpoint overrides applied on load).
         const base = total / Arch.ple_num_shards;
         const rem = total % Arch.ple_num_shards;
         var cursor: u64 = 0;
@@ -90,8 +106,16 @@ pub const PleHasher = struct {
         return self;
     }
 
-    /// Compute the 16 per-head row indices (0..head_vocab_sizes[h]-1) for one token step
-    /// and advance `history` in place (`_shift_right_ignore_eos` semantics).
+    pub fn setExactShardRowCounts(self: *PleHasher, counts: [Arch.ple_num_shards]u64) void {
+        var cursor: u64 = 0;
+        for (0..Arch.ple_num_shards) |sh| {
+            self.shard_rows[sh] = counts[sh];
+            self.shard_row_starts[sh] = cursor;
+            cursor += counts[sh];
+        }
+        self.shard_row_starts[Arch.ple_num_shards] = cursor;
+    }
+
     pub fn hashStep(
         self: *const PleHasher,
         tok: u32,
@@ -123,10 +147,8 @@ pub const PleHasher = struct {
         local_row: u64,
     };
 
-    /// Resolve `(head, head_row)` to `(shard_idx, local_row)` across the 128 PLE shards.
     pub fn resolveShard(self: *const PleHasher, head: usize, head_row: u64) ShardLoc {
         const global_row = self.head_offsets[head] + head_row;
-        // Binary search in `shard_row_starts` (only 7 iterations for 128 shards).
         var lo: usize = 0;
         var hi: usize = Arch.ple_num_shards;
         while (lo + 1 < hi) {
@@ -141,6 +163,220 @@ pub const PleHasher = struct {
             .shard_idx = @intCast(lo),
             .local_row = global_row - self.shard_row_starts[lo],
         };
+    }
+};
+
+pub const PleTableFormat = enum(u8) {
+    bf16 = 0,
+    affine_q4_gs32 = 1,
+};
+
+const MmappedFile = struct {
+    ptr: [*]const u8,
+    len: usize,
+    fd: c.fd_t,
+};
+
+const PleShardView = struct {
+    rows: u64 = 0,
+    /// Pointer directly into host `mmap` (zero Metal buffer allocation!).
+    weight_ptr: [*]const u8 = undefined,
+    scales_ptr: ?[*]const u16 = null,
+    biases_ptr: ?[*]const u16 = null,
+};
+
+/// Host-PLE Streaming Table: keeps all 128 n-gram shards (`11.9 GiB` oQ4e / `38.1 GiB` BF16)
+/// strictly in OS page-cached host `mmap()` — ZERO Metal wired GPU VRAM!
+/// CPU hashes 2/3-grams from `token_ids` and streams `16 x 128` BF16 values (`4 KiB/token`)
+/// directly into the unified staging buffer overlapped with Layer 0.
+pub const HostPleTable = struct {
+    allocator: std.mem.Allocator,
+    hasher: PleHasher,
+    format: PleTableFormat,
+    weight_scale: f32 = 1.0,
+    mapped_files: std.ArrayList(MmappedFile) = .empty,
+    shards: [Arch.ple_num_shards]PleShardView = @splat(.{}),
+    total_host_bytes: u64 = 0,
+
+    pub fn initFromSafetensors(
+        allocator: std.mem.Allocator,
+        st: *const safetensors.SafetensorSet,
+        prefix: []const u8,
+    ) !HostPleTable {
+        var self = HostPleTable{
+            .allocator = allocator,
+            .hasher = PleHasher.init(0),
+            .format = .affine_q4_gs32,
+        };
+        errdefer self.deinit();
+
+        // Detect naming style (`shards.<i` vs `shard_<i`) & format (`U32` Q4 gs=32 vs `BF16`).
+        var name_buf: [256]u8 = undefined;
+        const probe_mlx = try std.fmt.bufPrint(&name_buf, "{s}layers.1.ple.ple_embedding.ngram_embedding.shards.0.weight", .{prefix});
+        const use_mlx_style = (st.get(probe_mlx) != null);
+
+        // Map only the distinct safetensors files that contain PLE shards.
+        const file_map_idx = try allocator.alloc(?usize, st.shards.len);
+        defer allocator.free(file_map_idx);
+        @memset(file_map_idx, null);
+
+        var row_counts: [Arch.ple_num_shards]u64 = @splat(0);
+
+        for (0..Arch.ple_num_shards) |sh_idx| {
+            var w_name_buf: [256]u8 = undefined;
+            const w_name = if (use_mlx_style)
+                try std.fmt.bufPrint(&w_name_buf, "{s}layers.1.ple.ple_embedding.ngram_embedding.shards.{d}.weight", .{ prefix, sh_idx })
+            else
+                try std.fmt.bufPrint(&w_name_buf, "{s}layers.1.ple.ple_embedding.ngram_embedding.shard_{d}.weight", .{ prefix, sh_idx });
+
+            const w_info = st.get(w_name) orelse return error.MissingPleShard;
+            if (sh_idx == 0) {
+                self.format = if (w_info.dtype == .BF16) .bf16 else .affine_q4_gs32;
+            }
+            const base_ptr = try self.ensureFileMapped(st, w_info.shard_idx, file_map_idx);
+            row_counts[sh_idx] = @intCast(w_info.shape[0]);
+
+            var view = PleShardView{
+                .rows = row_counts[sh_idx],
+                .weight_ptr = base_ptr + w_info.file_offset,
+            };
+            self.total_host_bytes += w_info.byte_len;
+
+            if (self.format == .affine_q4_gs32) {
+                var sc_buf: [256]u8 = undefined;
+                var bi_buf: [256]u8 = undefined;
+                const sc_name = try std.fmt.bufPrint(&sc_buf, "{s}layers.1.ple.ple_embedding.ngram_embedding.shards.{d}.scales", .{ prefix, sh_idx });
+                const bi_name = try std.fmt.bufPrint(&bi_buf, "{s}layers.1.ple.ple_embedding.ngram_embedding.shards.{d}.biases", .{ prefix, sh_idx });
+                const sc_info = st.get(sc_name) orelse return error.MissingPleScales;
+                const bi_info = st.get(bi_name) orelse return error.MissingPleBiases;
+                const sc_base = try self.ensureFileMapped(st, sc_info.shard_idx, file_map_idx);
+                const bi_base = try self.ensureFileMapped(st, bi_info.shard_idx, file_map_idx);
+                view.scales_ptr = @ptrCast(@alignCast(sc_base + sc_info.file_offset));
+                view.biases_ptr = @ptrCast(@alignCast(bi_base + bi_info.file_offset));
+                self.total_host_bytes += sc_info.byte_len + bi_info.byte_len;
+            }
+            self.shards[sh_idx] = view;
+        }
+
+        self.hasher.setExactShardRowCounts(row_counts);
+
+        // Optional scalar `weight_scale` tensor if present in checkpoint
+        var ws_buf: [256]u8 = undefined;
+        const ws_name = try std.fmt.bufPrint(&ws_buf, "{s}layers.1.ple.ple_embedding.ngram_embedding.weight_scale", .{prefix});
+        if (st.get(ws_name)) |ws_info| {
+            if (ws_info.byte_len == 4 and ws_info.dtype == .F32) {
+                var f: f32 = 1.0;
+                try st.readTensor(ws_info, std.mem.asBytes(&f));
+                if (f != 0.0 and !std.math.isNan(f)) self.weight_scale = f;
+            } else if (ws_info.byte_len == 2 and ws_info.dtype == .BF16) {
+                var h: u16 = 0;
+                try st.readTensor(ws_info, std.mem.asBytes(&h));
+                const f = bf16ToF32(h);
+                if (f != 0.0 and !std.math.isNan(f)) self.weight_scale = f;
+            }
+        }
+
+        // Cross-check `layer_multipliers` if stored in checkpoint!
+        var mult_buf: [256]u8 = undefined;
+        const mult_name = try std.fmt.bufPrint(&mult_buf, "{s}layers.1.ple.ple_embedding.layer_multipliers", .{prefix});
+        if (st.get(mult_name)) |m_info| {
+            if (m_info.dtype == .I64 and m_info.numel() == Arch.ple_ngram_size) {
+                var ckpt_m: [Arch.ple_ngram_size]u64 = undefined;
+                try st.readTensor(m_info, std.mem.sliceAsBytes(&ckpt_m));
+                self.hasher.multipliers = ckpt_m;
+            }
+        }
+
+        return self;
+    }
+
+    fn ensureFileMapped(
+        self: *HostPleTable,
+        st: *const safetensors.SafetensorSet,
+        st_shard_idx: u16,
+        file_map_idx: []?usize,
+    ) !([*]const u8) {
+        if (file_map_idx[st_shard_idx]) |idx| {
+            return self.mapped_files.items[idx].ptr;
+        }
+        const sh = st.shards[st_shard_idx];
+        const fd = c.open(sh.path.ptr, .{ .ACCMODE = .RDONLY }, @as(c.mode_t, 0));
+        if (fd < 0) return error.OpenFailed;
+        errdefer _ = c.close(fd);
+
+        const len: usize = @intCast(sh.file_size);
+        const mapped = mmap(null, len, PROT_READ, MAP_PRIVATE, fd, 0) orelse return error.MmapFailed;
+        if (@intFromPtr(mapped) == MAP_FAILED_ADDR) return error.MmapFailed;
+
+        const idx = self.mapped_files.items.len;
+        try self.mapped_files.append(self.allocator, .{
+            .ptr = @ptrCast(mapped),
+            .len = len,
+            .fd = fd,
+        });
+        file_map_idx[st_shard_idx] = idx;
+        return @ptrCast(mapped);
+    }
+
+    pub fn deinit(self: *HostPleTable) void {
+        for (self.mapped_files.items) |mf| {
+            _ = munmap(@constCast(@ptrCast(mf.ptr)), mf.len);
+            _ = c.close(mf.fd);
+        }
+        self.mapped_files.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    /// Gather & dequantize one token's `16 x 128 = 2,048` BF16 PLE embedding directly from host `mmap`
+    /// into `dst_bf16[0..2048]` (`4 KiB`) — zero GPU VRAM used for the 11.9–38.1 GiB table!
+    pub fn gatherTokenBf16(
+        self: *const HostPleTable,
+        tok: u32,
+        history: *PleTokenHistory,
+        dst_bf16: *[Arch.ple_embed_dim]u16,
+    ) void {
+        var head_rows: [Arch.ple_num_heads]u64 = undefined;
+        self.hasher.hashStep(tok, history, &head_rows);
+        const ws = self.weight_scale;
+
+        for (0..Arch.ple_num_heads) |h| {
+            const loc = self.hasher.resolveShard(h, head_rows[h]);
+            const view = self.shards[loc.shard_idx];
+            const out_seg = dst_bf16[h * Arch.ple_head_dim .. (h + 1) * Arch.ple_head_dim];
+
+            if (self.format == .bf16) {
+                const row_off: usize = @intCast(loc.local_row * Arch.ple_head_dim * 2);
+                const src: [*]const u16 = @ptrCast(@alignCast(view.weight_ptr + row_off));
+                if (ws == 1.0) {
+                    @memcpy(out_seg, src[0..Arch.ple_head_dim]);
+                } else {
+                    for (0..Arch.ple_head_dim) |d| {
+                        out_seg[d] = f32ToBf16(bf16ToF32(src[d]) * ws);
+                    }
+                }
+            } else {
+                // Affine Q4 gs=32: 128 dims = 64 bytes packed (16 u32) + 4 bf16 scales + 4 bf16 biases!
+                const w_row_off: usize = @intCast(loc.local_row * 64);
+                const sb_row_off: usize = @intCast(loc.local_row * 4);
+                const w_bytes = view.weight_ptr + w_row_off;
+                const sc_row = view.scales_ptr.? + sb_row_off;
+                const bi_row = view.biases_ptr.? + sb_row_off;
+
+                inline for (0..4) |g| {
+                    const sc = bf16ToF32(sc_row[g]) * ws;
+                    const bi = bf16ToF32(bi_row[g]) * ws;
+                    const d_base = g * 32;
+                    const b_base = g * 16;
+                    inline for (0..16) |j| {
+                        const byte = w_bytes[b_base + j];
+                        const q0: f32 = @floatFromInt(byte & 0x0F);
+                        const q1: f32 = @floatFromInt(byte >> 4);
+                        out_seg[d_base + j * 2 + 0] = f32ToBf16(q0 * sc + bi);
+                        out_seg[d_base + j * 2 + 1] = f32ToBf16(q1 * sc + bi);
+                    }
+                }
+            }
+        }
     }
 };
 
@@ -170,7 +406,6 @@ test "PleHasher matches mlx-lm qwen4_exp SplitMix64 prime-mod vectors bit-for-bi
         try std.testing.expectEqual(exp_h0[t], rows[0]);
         try std.testing.expectEqual(exp_h8[t], rows[8]);
 
-        // Verify shard resolution round-trips cleanly.
         const loc0 = hasher.resolveShard(0, rows[0]);
         try std.testing.expectEqual(hasher.head_offsets[0] + rows[0], hasher.shard_row_starts[loc0.shard_idx] + loc0.local_row);
         const loc8 = hasher.resolveShard(8, rows[8]);

@@ -1,0 +1,2 @@
+{"tag":"qwen4max-v0","model":"Qwen4-35B-A3B-oQ4e-mtp","ctx":512,"decode_c1_ms":17.58,"decode_c1_tps":56.9,"decode_c4_ms":25.47,"decode_c4_tps":157.1,"decode_c16_ms":84.98,"decode_c16_tps":188.3,"prefill_512_ms":667.39,"prefill_512_tps":767.2,"needle_3359_pass":true}
+{"tag":"qwen4max-v1","model":"Qwen4-35B-A3B-oQ4e-mtp","ctx":512,"decode_c1_ms":8.27,"decode_c1_tps":120.9,"decode_c1_e2e_tps":130.8,"decode_c4_ms":15.27,"decode_c4_tps":261.9,"decode_c16_ms":80.50,"decode_c16_tps":198.7,"prefill_512_ms":227.45,"prefill_512_tps":2251.1,"needle_3359_pass":true}

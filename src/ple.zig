@@ -183,8 +183,8 @@ const PleShardView = struct {
     rows: u64 = 0,
     /// Pointer directly into host `mmap` (zero Metal buffer allocation!).
     weight_ptr: [*]const u8 = undefined,
-    scales_ptr: ?[*]const u16 = null,
-    biases_ptr: ?[*]const u16 = null,
+    scales_ptr: ?[*]align(1) const u16 = null,
+    biases_ptr: ?[*]align(1) const u16 = null,
 };
 
 /// Host-PLE Streaming Table: keeps all 128 n-gram shards (`11.9 GiB` oQ4e / `38.1 GiB` BF16)
@@ -253,8 +253,8 @@ pub const HostPleTable = struct {
                 const bi_info = st.get(bi_name) orelse return error.MissingPleBiases;
                 const sc_base = try self.ensureFileMapped(st, sc_info.shard_idx, file_map_idx);
                 const bi_base = try self.ensureFileMapped(st, bi_info.shard_idx, file_map_idx);
-                view.scales_ptr = @ptrCast(@alignCast(sc_base + sc_info.file_offset));
-                view.biases_ptr = @ptrCast(@alignCast(bi_base + bi_info.file_offset));
+                view.scales_ptr = @ptrCast(sc_base + sc_info.file_offset);
+                view.biases_ptr = @ptrCast(bi_base + bi_info.file_offset);
                 self.total_host_bytes += sc_info.byte_len + bi_info.byte_len;
             }
             self.shards[sh_idx] = view;
@@ -347,9 +347,9 @@ pub const HostPleTable = struct {
 
             if (self.format == .bf16) {
                 const row_off: usize = @intCast(loc.local_row * Arch.ple_head_dim * 2);
-                const src: [*]const u16 = @ptrCast(@alignCast(view.weight_ptr + row_off));
+                const src: [*]align(1) const u16 = @ptrCast(view.weight_ptr + row_off);
                 if (ws == 1.0) {
-                    @memcpy(out_seg, src[0..Arch.ple_head_dim]);
+                    for (0..Arch.ple_head_dim) |d| out_seg[d] = src[d];
                 } else {
                     for (0..Arch.ple_head_dim) |d| {
                         out_seg[d] = f32ToBf16(bf16ToF32(src[d]) * ws);

@@ -375,14 +375,14 @@ fn runProfile(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     var lib_buf: [4096]u8 = undefined;
     const lib_path = try resolveMetallibPath(&lib_buf);
 
-    const max_seq: u32 = @max(ctx_len + 64, 2048);
+    const max_seq: u32 = @max(ctx_len + 64, 4096);
     const blk_sz: u32 = @intCast(scheduler.kv_block_tokens);
     const blks_per_seq: u32 = (max_seq + blk_sz - 1) / blk_sz;
     var eng = try engine.Engine.init(allocator, lib_path, model_dir, .{
         .max_slots = 16,
         .max_seq_len = max_seq,
         .total_kv_blocks = 16 * blks_per_seq,
-        .prefill_chunk = 512,
+        .prefill_chunk = 2048,
         .force_rebuild_cache = rebuild_cache,
     });
     defer eng.deinit();
@@ -392,6 +392,7 @@ fn runProfile(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
         .{ .label = "C=4 dec ", .rows = 4, .batched = true },
         .{ .label = "C=16 dec", .rows = 16, .batched = true },
         .{ .label = "512 pf  ", .rows = 512, .batched = false },
+        .{ .label = "2048 pf ", .rows = 2048, .batched = false },
     };
 
     stdout_print("qwen4max Metal 4.0 Hardware Stage Profile (ctx={d}, BF16 KV):\n", .{ctx_len});

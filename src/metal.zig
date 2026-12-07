@@ -199,6 +199,27 @@ pub const Q4ArgmaxParams = extern struct {
     _pad1: u32 = 0,
 };
 
+pub const Q4XsumParams = extern struct {
+    rows: u32,
+    K: u32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+};
+
+pub const Q4DecodeExpertEntry = extern struct {
+    expert: u16,
+    count: u16,
+    slots: [16]u8,
+};
+
+pub const Q4DecodeExpertMap = extern struct {
+    count: u32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+    _pad2: u32 = 0,
+    entries: [128]Q4DecodeExpertEntry,
+};
+
 pub extern "c" fn q4_metal_init(metallib_path: [*:0]const u8) ?*Q4MetalCtx;
 pub extern "c" fn q4_metal_free(ctx: *Q4MetalCtx) void;
 pub extern "c" fn q4_metal_device_name(ctx: *Q4MetalCtx) [*:0]const u8;

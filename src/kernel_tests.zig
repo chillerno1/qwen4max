@@ -165,7 +165,18 @@ test "GPU vs CPU oracle: q4_qmm_decode & q4_qmm_nax across BF16, Q8(64/128), Q6(
                 .mode = mc.mode,
                 .group_size = @intCast(mc.gs),
             };
+            const k_xs = c.q4_metal_get_kernel(ctx, "q4_xsum_gs64");
+            const xs_buf = c.q4_metal_alloc_shared(ctx, M * (K / 64) * 4) orelse return error.AllocFailed;
+            defer c.q4_metal_buf_free(xs_buf);
+
             c.q4_metal_begin(ctx, 0);
+            if (M > 8 and mc.mode != 0) {
+                const px = c.Q4XsumParams{ .rows = @intCast(M), .K = @intCast(K) };
+                c.q4_metal_set_buf(ctx, x_buf, 0, 0);
+                c.q4_metal_set_buf(ctx, xs_buf, 0, 1);
+                c.q4_metal_set_bytes(ctx, &px, @sizeOf(c.Q4XsumParams), 2);
+                c.q4_metal_dispatch_threadgroups(ctx, k_xs, @intCast(((K / 64) + 15) / 16), @intCast(M), 1, 32, 1, 1);
+            }
             c.q4_metal_set_buf(ctx, x_buf, 0, 0);
             c.q4_metal_set_buf(ctx, w_buf, 0, 1);
             c.q4_metal_set_buf(ctx, sc_buf, 0, 2);
@@ -175,7 +186,9 @@ test "GPU vs CPU oracle: q4_qmm_decode & q4_qmm_nax across BF16, Q8(64/128), Q6(
             if (M <= 8) {
                 c.q4_metal_dispatch_threadgroups(ctx, k_dec, @intCast((N + 3) / 4), 1, 1, 128, 1, 1);
             } else {
-                c.q4_metal_dispatch_threadgroups(ctx, k_nax, @intCast((N + 31) / 32), @intCast((M + 31) / 32), 1, 128, 1, 1);
+                const bm: usize = if (M > 32) 64 else 32;
+                c.q4_metal_set_buf(ctx, xs_buf, 0, 6);
+                c.q4_metal_dispatch_threadgroups(ctx, k_nax, @intCast((N + 63) / 64), @intCast((M + bm - 1) / bm), 1, 128, 1, 1);
             }
             _ = c.q4_metal_commit_wait(ctx);
 
@@ -1143,7 +1156,19 @@ test "GPU vs GPU parity: Token-Sorted Exact-Factored NAX MoE (M=45) vs decode Mo
     c.q4_metal_set_bytes(ctx, &pm, @sizeOf(c.Q4MoeParams), 7);
     c.q4_metal_dispatch_threadgroups(ctx, k_w2_dec, H / 4, rows, 1, 128, 1, 1);
 
-    // Accelerated: Token-Sorted NAX MoE
+    // Accelerated: Zero-Spill Double-Buffered BM=32/64 NAX MoE + hoisted xsum!
+    const k_xs = c.q4_metal_get_kernel(ctx, "q4_xsum_gs64");
+    const xs_x = c.q4_metal_alloc_shared(ctx, rows * (H / 64) * 4) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(xs_x);
+    const xs_a = c.q4_metal_alloc_shared(ctx, rows * K_TOP * (I / 64) * 4) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(xs_a);
+
+    const pxx = c.Q4XsumParams{ .rows = rows, .K = H };
+    c.q4_metal_set_buf(ctx, x_buf, 0, 0);
+    c.q4_metal_set_buf(ctx, xs_x, 0, 1);
+    c.q4_metal_set_bytes(ctx, &pxx, @sizeOf(c.Q4XsumParams), 2);
+    c.q4_metal_dispatch_threadgroups(ctx, k_xs, ((H / 64) + 15) / 16, rows, 1, 32, 1, 1);
+
     c.q4_metal_set_buf(ctx, idx_buf, 0, 0);
     c.q4_metal_set_buf(ctx, sorted_rk, 0, 1);
     c.q4_metal_set_buf(ctx, tiles_buf, 0, 2);
@@ -1160,7 +1185,14 @@ test "GPU vs GPU parity: Token-Sorted Exact-Factored NAX MoE (M=45) vs decode Mo
     c.q4_metal_set_buf(ctx, bi13_buf, 0, 6);
     c.q4_metal_set_buf(ctx, act_sorted, 0, 7);
     c.q4_metal_set_bytes(ctx, &pm, @sizeOf(c.Q4MoeParams), 8);
+    c.q4_metal_set_buf(ctx, xs_x, 0, 9);
     c.q4_metal_dispatch_threadgroups(ctx, k_w13_nax, I / 32, max_tiles, 1, 128, 1, 1);
+
+    const pxa = c.Q4XsumParams{ .rows = rows * K_TOP, .K = I };
+    c.q4_metal_set_buf(ctx, act_sorted, 0, 0);
+    c.q4_metal_set_buf(ctx, xs_a, 0, 1);
+    c.q4_metal_set_bytes(ctx, &pxa, @sizeOf(c.Q4XsumParams), 2);
+    c.q4_metal_dispatch_threadgroups(ctx, k_xs, ((I / 64) + 15) / 16, rows * K_TOP, 1, 32, 1, 1);
 
     c.q4_metal_set_buf(ctx, act_sorted, 0, 0);
     c.q4_metal_set_buf(ctx, sorted_rk, 0, 1);
@@ -1172,7 +1204,8 @@ test "GPU vs GPU parity: Token-Sorted Exact-Factored NAX MoE (M=45) vs decode Mo
     c.q4_metal_set_buf(ctx, bi2_buf, 0, 7);
     c.q4_metal_set_buf(ctx, partial_out, 0, 8);
     c.q4_metal_set_bytes(ctx, &pm, @sizeOf(c.Q4MoeParams), 9);
-    c.q4_metal_dispatch_threadgroups(ctx, k_w2_nax, H / 32, max_tiles, 1, 128, 1, 1);
+    c.q4_metal_set_buf(ctx, xs_a, 0, 10);
+    c.q4_metal_dispatch_threadgroups(ctx, k_w2_nax, H / 64, max_tiles, 1, 128, 1, 1);
 
     c.q4_metal_set_buf(ctx, partial_out, 0, 0);
     c.q4_metal_set_buf(ctx, out_nax, 0, 1);
@@ -1190,6 +1223,59 @@ test "GPU vs GPU parity: Token-Sorted Exact-Factored NAX MoE (M=45) vs decode Mo
         if (rel > max_rel) max_rel = rel;
     }
     try std.testing.expect(max_rel < 0.02);
+
+    // Also verify Distinct-Expert Map + Weight-Sharing W13 + Slot-Parallel W2 (`M = 16`)!
+    const k_dmap = c.q4_metal_get_kernel(ctx, "q4_moe_decode_map");
+    const k_dw13 = c.q4_metal_get_kernel(ctx, "q4_moe_w13_decode_shared");
+    const k_dw2 = c.q4_metal_get_kernel(ctx, "q4_moe_w2_slot_shared");
+    try std.testing.expect(k_dmap >= 0 and k_dw13 >= 0 and k_dw2 >= 0);
+
+    const dmap_buf = c.q4_metal_alloc_shared(ctx, @sizeOf(c.Q4DecodeExpertMap)) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(dmap_buf);
+    const out_sh = c.q4_metal_alloc_shared(ctx, 16 * H * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(out_sh);
+    const pm16 = c.Q4MoeParams{ .rows = 16, .hidden_size = H, .inter_size = I, .n_experts = E, .top_k = K_TOP, .mode = 5, .group_size = 64 };
+
+    c.q4_metal_begin(ctx, 0);
+    c.q4_metal_set_buf(ctx, idx_buf, 0, 0);
+    c.q4_metal_set_buf(ctx, dmap_buf, 0, 1);
+    c.q4_metal_set_bytes(ctx, &pm16, @sizeOf(c.Q4MoeParams), 2);
+    c.q4_metal_dispatch_threadgroups(ctx, k_dmap, 1, 1, 1, 128, 1, 1);
+
+    c.q4_metal_set_buf(ctx, x_buf, 0, 0);
+    c.q4_metal_set_buf(ctx, dmap_buf, 0, 1);
+    c.q4_metal_set_buf(ctx, w13_buf, 0, 2);
+    c.q4_metal_set_buf(ctx, sc13_buf, 0, 3);
+    c.q4_metal_set_buf(ctx, bi13_buf, 0, 4);
+    c.q4_metal_set_buf(ctx, act_sorted, 0, 5);
+    c.q4_metal_set_bytes(ctx, &pm16, @sizeOf(c.Q4MoeParams), 6);
+    c.q4_metal_dispatch_threadgroups(ctx, k_dw13, I / 4, 16 * K_TOP, 1, 128, 1, 1);
+
+    c.q4_metal_set_buf(ctx, act_sorted, 0, 0);
+    c.q4_metal_set_buf(ctx, dmap_buf, 0, 1);
+    c.q4_metal_set_buf(ctx, rw_buf, 0, 2);
+    c.q4_metal_set_buf(ctx, w2_buf, 0, 3);
+    c.q4_metal_set_buf(ctx, sc2_buf, 0, 4);
+    c.q4_metal_set_buf(ctx, bi2_buf, 0, 5);
+    c.q4_metal_set_buf(ctx, partial_out, 0, 6);
+    c.q4_metal_set_bytes(ctx, &pm16, @sizeOf(c.Q4MoeParams), 7);
+    c.q4_metal_dispatch_threadgroups(ctx, k_dw2, H / 4, 16 * K_TOP, 1, 128, 1, 1);
+
+    c.q4_metal_set_buf(ctx, partial_out, 0, 0);
+    c.q4_metal_set_buf(ctx, out_sh, 0, 1);
+    c.q4_metal_set_bytes(ctx, &pm16, @sizeOf(c.Q4MoeParams), 2);
+    c.q4_metal_dispatch_threadgroups(ctx, k_sum_k, 16, 1, 1, 256, 1, 1);
+    _ = c.q4_metal_commit_wait(ctx);
+
+    const p_sh: [*]const u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(out_sh).?));
+    var max_rel_sh: f32 = 0;
+    for (0..16 * H) |i| {
+        const a = bf16ToF32(p_dec[i]);
+        const b = bf16ToF32(p_sh[i]);
+        const rel = @abs(a - b) / @max(@abs(a), 1.0);
+        if (rel > max_rel_sh) max_rel_sh = rel;
+    }
+    try std.testing.expect(max_rel_sh < 0.02);
 }
 
 test "GPU vs GPU parity: Chunkwise WY GDN Prefill (BT=32, T=73) vs Sequential FP32 GDN" {

@@ -46,6 +46,7 @@ pub const ProfileBreakdown = struct {
 const KernelIds = struct {
     embed_tile: c_int,
     group_rms: c_int,
+    xsum_gs64: c_int,
     qmm_decode: c_int,
     qmm_nax: c_int,
     hc_down_act: c_int,
@@ -68,8 +69,9 @@ const KernelIds = struct {
     moe_route_logits: c_int,
     moe_route_logits_nax: c_int,
     moe_route_select: c_int,
-    moe_w13: c_int,
-    moe_w2: c_int,
+    moe_decode_map: c_int,
+    moe_w13_decode_shared: c_int,
+    moe_w2_slot_shared: c_int,
     moe_build_tiles: c_int,
     moe_w13_nax: c_int,
     moe_w2_nax: c_int,
@@ -83,6 +85,7 @@ const KernelIds = struct {
         return .{
             .embed_tile = try req(ctx, "q4_embed_tile_q8"),
             .group_rms = try req(ctx, "q4_group_rms_norm_bf16"),
+            .xsum_gs64 = try req(ctx, "q4_xsum_gs64"),
             .qmm_decode = try req(ctx, "q4_qmm_decode"),
             .qmm_nax = try req(ctx, "q4_qmm_nax"),
             .hc_down_act = try req(ctx, "q4_hc_down_act"),
@@ -105,8 +108,9 @@ const KernelIds = struct {
             .moe_route_logits = try req(ctx, "q4_moe_route_logits"),
             .moe_route_logits_nax = try req(ctx, "q4_moe_route_logits_nax"),
             .moe_route_select = try req(ctx, "q4_moe_route_select"),
-            .moe_w13 = try req(ctx, "q4_moe_w13_act"),
-            .moe_w2 = try req(ctx, "q4_moe_w2_reduce"),
+            .moe_decode_map = try req(ctx, "q4_moe_decode_map"),
+            .moe_w13_decode_shared = try req(ctx, "q4_moe_w13_decode_shared"),
+            .moe_w2_slot_shared = try req(ctx, "q4_moe_w2_slot_shared"),
             .moe_build_tiles = try req(ctx, "q4_moe_build_tiles"),
             .moe_w13_nax = try req(ctx, "q4_moe_w13_nax"),
             .moe_w2_nax = try req(ctx, "q4_moe_w2_nax"),
@@ -194,6 +198,8 @@ pub const Engine = struct {
     qsa_attn_buf: *metal.Q4MetalBuf, // [max_rows, 4096] BF16
 
     // MoE scratch (decode + Token-Sorted Metal 4.0 NAX)
+    xsum_buf: *metal.Q4MetalBuf, // [max_rows, 128] F32 hoisted activation group sums
+    moe_decode_map_buf: *metal.Q4MetalBuf, // Q4DecodeExpertMap (`M <= 16`)
     moe_router_logits_buf: *metal.Q4MetalBuf, // [max_rows, 256] F32
     moe_topk_idx_buf: *metal.Q4MetalBuf, // [max_rows, 8] U32
     moe_topk_w_buf: *metal.Q4MetalBuf, // [max_rows, 8] F32
@@ -306,15 +312,17 @@ pub const Engine = struct {
             .qsa_sel_cnt_buf = try allocShared(ctx, mr * 4),
             .qsa_attn_buf = try allocShared(ctx, mr * Arch.qsa_q_dim * 2),
 
+            .xsum_buf = try allocShared(ctx, mr * (Arch.hc_dim / 64) * 4),
+            .moe_decode_map_buf = try allocShared(ctx, @sizeOf(metal.Q4DecodeExpertMap)),
             .moe_router_logits_buf = try allocShared(ctx, mr * Arch.num_experts * 4),
             .moe_topk_idx_buf = try allocShared(ctx, mr * Arch.top_k * 4),
             .moe_topk_w_buf = try allocShared(ctx, mr * Arch.top_k * 4),
             .moe_act_buf = try allocShared(ctx, mr * Arch.top_k * Arch.moe_intermediate_size * 2),
             .moe_sorted_rk_buf = try allocShared(ctx, mr * Arch.top_k * 4),
-            .moe_tiles_buf = try allocShared(ctx, (Arch.num_experts + (mr * Arch.top_k + 31) / 32) * @sizeOf(metal.Q4MoeTileDesc)),
+            .moe_tiles_buf = try allocShared(ctx, (Arch.num_experts + (mr * Arch.top_k + 63) / 64) * @sizeOf(metal.Q4MoeTileDesc)),
             .moe_tile_cnt_buf = try allocShared(ctx, 16),
             .moe_partial_out_buf = try allocShared(ctx, mr * Arch.top_k * Arch.hidden_size * 2),
-            .max_moe_tiles = @intCast(Arch.num_experts + (mr * Arch.top_k + 31) / 32),
+            .max_moe_tiles = @intCast(Arch.num_experts + (mr * Arch.top_k + 63) / 64),
             .moe_sh_g_buf = try allocShared(ctx, mr * Arch.shared_expert_intermediate_size * 2),
             .moe_sh_u_buf = try allocShared(ctx, mr * Arch.shared_expert_intermediate_size * 2),
             .moe_sh_act_buf = try allocShared(ctx, mr * Arch.shared_expert_intermediate_size * 2),
@@ -346,7 +354,8 @@ pub const Engine = struct {
             self.qsa_qproj_buf,         self.qsa_kproj_buf,   self.qsa_vproj_buf,
             self.qsa_q_buf,             self.qsa_gate_buf,    self.qsa_idx_qk_buf,
             self.qsa_qidx_buf,          self.qsa_sel_blks_buf, self.qsa_sel_cnt_buf,
-            self.qsa_attn_buf,          self.moe_router_logits_buf, self.moe_topk_idx_buf,
+            self.qsa_attn_buf,          self.xsum_buf,         self.moe_decode_map_buf,
+            self.moe_router_logits_buf, self.moe_topk_idx_buf,
             self.moe_topk_w_buf,        self.moe_act_buf,     self.moe_sorted_rk_buf,
             self.moe_tiles_buf,         self.moe_tile_cnt_buf, self.moe_partial_out_buf,
             self.moe_sh_g_buf,          self.moe_sh_u_buf,    self.moe_sh_act_buf,
@@ -399,7 +408,16 @@ pub const Engine = struct {
         }
     }
 
-    inline fn encodeQmm(
+    inline fn encodeXsum(self: *const Engine, x_buf: *metal.Q4MetalBuf, x_off: usize, rows: u32, K: u32) void {
+        const px = metal.Q4XsumParams{ .rows = rows, .K = K };
+        const groups: u32 = K >> 6;
+        metal.q4_metal_set_buf(self.ctx, x_buf, x_off, 0);
+        metal.q4_metal_set_buf(self.ctx, self.xsum_buf, 0, 1);
+        metal.q4_metal_set_bytes(self.ctx, &px, @sizeOf(metal.Q4XsumParams), 2);
+        metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.xsum_gs64, (groups + 15) / 16, rows, 1, 32, 1, 1);
+    }
+
+    inline fn encodeQmmEx(
         self: *const Engine,
         x_buf: *metal.Q4MetalBuf,
         x_off: usize,
@@ -407,7 +425,11 @@ pub const Engine = struct {
         y_buf: *metal.Q4MetalBuf,
         y_off: usize,
         M: u32,
+        xsum_ready: bool,
     ) void {
+        if (M > 8 and !xsum_ready and lin.mode != 0) {
+            self.encodeXsum(x_buf, x_off, M, lin.in_dim);
+        }
         const params = metal.Q4QmmParams{
             .M = M,
             .N = lin.out_dim,
@@ -426,8 +448,22 @@ pub const Engine = struct {
         if (M <= 8) {
             metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.qmm_decode, (lin.out_dim + 3) / 4, 1, 1, 128, 1, 1);
         } else {
-            metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.qmm_nax, (lin.out_dim + 31) / 32, (M + 31) / 32, 1, 128, 1, 1);
+            const bm: u32 = if (M > 32) 64 else 32;
+            metal.q4_metal_set_buf(self.ctx, self.xsum_buf, 0, 6);
+            metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.qmm_nax, (lin.out_dim + 63) / 64, (M + bm - 1) / bm, 1, 128, 1, 1);
         }
+    }
+
+    inline fn encodeQmm(
+        self: *const Engine,
+        x_buf: *metal.Q4MetalBuf,
+        x_off: usize,
+        lin: weights_mod.QuantLinearRef,
+        y_buf: *metal.Q4MetalBuf,
+        y_off: usize,
+        M: u32,
+    ) void {
+        self.encodeQmmEx(x_buf, x_off, lin, y_buf, y_off, M, false);
     }
 
     fn encodeHyperConnRead(self: *const Engine, hc: weights_mod.HyperConnRef, M: u32, use_combine: bool) void {
@@ -516,8 +552,9 @@ pub const Engine = struct {
         const pg = self.weights.manifest.ple_gpu;
 
         // 1. Project CPU-gathered Host-PLE embeddings -> key [M, 8192], value [M, 2048]
-        self.encodeQmm(self.ple_emb_buf, 0, pg.key_proj, self.ple_key_buf, 0, M);
-        self.encodeQmm(self.ple_emb_buf, 0, pg.value_proj, self.ple_val_buf, 0, M);
+        if (M > 8) self.encodeXsum(self.ple_emb_buf, 0, M, Arch.ple_embed_dim);
+        self.encodeQmmEx(self.ple_emb_buf, 0, pg.key_proj, self.ple_key_buf, 0, M, M > 8);
+        self.encodeQmmEx(self.ple_emb_buf, 0, pg.value_proj, self.ple_val_buf, 0, M, M > 8);
 
         // 2. GroupRMSNorm on key (in-place via normed_buf) and query (`hyper_buf`)
         const p_rms = metal.Q4RmsNormParams{ .rows = M, .dim = Arch.hc_dim, .group_size = Arch.hidden_size, .eps = Arch.rms_norm_eps };
@@ -580,10 +617,11 @@ pub const Engine = struct {
         const ssm_layer_off = @as(usize, gdn_idx) * ms * Arch.gdn_num_v_heads * Arch.gdn_v_head_dim * Arch.gdn_k_head_dim * 4;
         const conv_layer_off = @as(usize, gdn_idx) * ms * Arch.gdn_conv_state_len * Arch.gdn_conv_dim * 2;
 
-        self.encodeQmm(self.sub_in_buf, 0, gdn.in_proj_qkv, self.gdn_qkv_buf, 0, M);
-        self.encodeQmm(self.sub_in_buf, 0, gdn.in_proj_z, self.gdn_z_buf, 0, M);
-        self.encodeQmm(self.sub_in_buf, 0, gdn.in_proj_a, self.gdn_a_buf, 0, M);
-        self.encodeQmm(self.sub_in_buf, 0, gdn.in_proj_b, self.gdn_b_buf, 0, M);
+        if (M > 8) self.encodeXsum(self.sub_in_buf, 0, M, Arch.hidden_size);
+        self.encodeQmmEx(self.sub_in_buf, 0, gdn.in_proj_qkv, self.gdn_qkv_buf, 0, M, M > 8);
+        self.encodeQmmEx(self.sub_in_buf, 0, gdn.in_proj_z, self.gdn_z_buf, 0, M, M > 8);
+        self.encodeQmmEx(self.sub_in_buf, 0, gdn.in_proj_a, self.gdn_a_buf, 0, M, M > 8);
+        self.encodeQmmEx(self.sub_in_buf, 0, gdn.in_proj_b, self.gdn_b_buf, 0, M, M > 8);
 
         const p_conv = metal.Q4GdnConvParams{
             .n_tokens = M,
@@ -669,10 +707,11 @@ pub const Engine = struct {
         const idx_raw_off = @as(usize, qsa_idx) * ms * @as(usize, self.cfg.max_seq_len) * Arch.indexer_head_dim * 2;
         const idx_blk_off = @as(usize, qsa_idx) * ms * (@as(usize, self.cfg.max_seq_len) / Arch.indexer_compress_ratio) * Arch.indexer_head_dim * 2;
 
-        self.encodeQmm(self.sub_in_buf, 0, qsa.q_proj, self.qsa_qproj_buf, 0, M);
-        self.encodeQmm(self.sub_in_buf, 0, qsa.k_proj, self.qsa_kproj_buf, 0, M);
-        self.encodeQmm(self.sub_in_buf, 0, qsa.v_proj, self.qsa_vproj_buf, 0, M);
-        self.encodeQmm(self.sub_in_buf, 0, qsa.index_qk_proj, self.qsa_idx_qk_buf, 0, M);
+        if (M > 8) self.encodeXsum(self.sub_in_buf, 0, M, Arch.hidden_size);
+        self.encodeQmmEx(self.sub_in_buf, 0, qsa.q_proj, self.qsa_qproj_buf, 0, M, M > 8);
+        self.encodeQmmEx(self.sub_in_buf, 0, qsa.k_proj, self.qsa_kproj_buf, 0, M, M > 8);
+        self.encodeQmmEx(self.sub_in_buf, 0, qsa.v_proj, self.qsa_vproj_buf, 0, M, M > 8);
+        self.encodeQmmEx(self.sub_in_buf, 0, qsa.index_qk_proj, self.qsa_idx_qk_buf, 0, M, M > 8);
 
         const p_prep = metal.Q4QsaPrepParams{
             .n_tokens = M,
@@ -820,28 +859,40 @@ pub const Engine = struct {
             .group_size = moe.w13.group_size,
             .flags = if (self.cfg.exec_mode == .bit_locked) 1 else 0,
         };
-        if (M <= 8) {
+        if (M <= 16) {
+            // Distinct-Expert Map + Weight-Sharing W13 + Slot-Parallel W2 (`inkmax-v6` recipe!)
+            metal.q4_metal_set_buf(self.ctx, self.moe_topk_idx_buf, 0, 0);
+            metal.q4_metal_set_buf(self.ctx, self.moe_decode_map_buf, 0, 1);
+            metal.q4_metal_set_bytes(self.ctx, &p_moe, @sizeOf(metal.Q4MoeParams), 2);
+            metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.moe_decode_map, 1, 1, 1, 128, 1, 1);
+
+            const max_entries: u32 = M * @as(u32, Arch.top_k);
             metal.q4_metal_set_buf(self.ctx, self.sub_in_buf, 0, 0);
-            metal.q4_metal_set_buf(self.ctx, self.moe_topk_idx_buf, 0, 1);
+            metal.q4_metal_set_buf(self.ctx, self.moe_decode_map_buf, 0, 1);
             metal.q4_metal_set_buf(self.ctx, wb, @intCast(moe.w13.w_off), 2);
             metal.q4_metal_set_buf(self.ctx, wb, @intCast(moe.w13.sc_off), 3);
             metal.q4_metal_set_buf(self.ctx, wb, @intCast(moe.w13.bi_off), 4);
             metal.q4_metal_set_buf(self.ctx, self.moe_act_buf, 0, 5);
             metal.q4_metal_set_bytes(self.ctx, &p_moe, @sizeOf(metal.Q4MoeParams), 6);
-            metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.moe_w13, Arch.moe_intermediate_size / 4, M * @as(u32, Arch.top_k), 1, 128, 1, 1);
+            metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.moe_w13_decode_shared, Arch.moe_intermediate_size / 4, max_entries, 1, 128, 1, 1);
 
             metal.q4_metal_set_buf(self.ctx, self.moe_act_buf, 0, 0);
-            metal.q4_metal_set_buf(self.ctx, self.moe_topk_idx_buf, 0, 1);
+            metal.q4_metal_set_buf(self.ctx, self.moe_decode_map_buf, 0, 1);
             metal.q4_metal_set_buf(self.ctx, self.moe_topk_w_buf, 0, 2);
             metal.q4_metal_set_buf(self.ctx, wb, @intCast(moe.w2.w_off), 3);
             metal.q4_metal_set_buf(self.ctx, wb, @intCast(moe.w2.sc_off), 4);
             metal.q4_metal_set_buf(self.ctx, wb, @intCast(moe.w2.bi_off), 5);
-            metal.q4_metal_set_buf(self.ctx, self.sub_out_buf, 0, 6);
+            metal.q4_metal_set_buf(self.ctx, self.moe_partial_out_buf, 0, 6);
             metal.q4_metal_set_bytes(self.ctx, &p_moe, @sizeOf(metal.Q4MoeParams), 7);
-            metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.moe_w2, Arch.hidden_size / 4, M, 1, 128, 1, 1);
+            metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.moe_w2_slot_shared, Arch.hidden_size / 4, max_entries, 1, 128, 1, 1);
+
+            metal.q4_metal_set_buf(self.ctx, self.moe_partial_out_buf, 0, 0);
+            metal.q4_metal_set_buf(self.ctx, self.sub_out_buf, 0, 1);
+            metal.q4_metal_set_bytes(self.ctx, &p_moe, @sizeOf(metal.Q4MoeParams), 2);
+            metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.moe_sum_k, M, 8, 1, 256, 1, 1);
         } else {
-            // Token-Sorted Exact-Factored Metal 4.0 NAX MoE (for C=16..256 batching & prefill!)
-            const dyn_tiles: u32 = @min(self.max_moe_tiles, @as(u32, Arch.num_experts) + (M * @as(u32, Arch.top_k) + 31) / 32);
+            // Zero-Spill Double-Buffered Occupancy-Aware BM=32/64 NAX MoE (C=32..256 & Prefill!)
+            const dyn_tiles: u32 = @min(self.max_moe_tiles, @as(u32, Arch.num_experts) + (M * @as(u32, Arch.top_k) + 63) / 64);
             const p_sort = metal.Q4MoeSortParams{
                 .rows = M,
                 .top_k = Arch.top_k,
@@ -855,6 +906,7 @@ pub const Engine = struct {
             metal.q4_metal_set_bytes(self.ctx, &p_sort, @sizeOf(metal.Q4MoeSortParams), 4);
             metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.moe_build_tiles, 1, 1, 1, 256, 1, 1);
 
+            self.encodeXsum(self.sub_in_buf, 0, M, Arch.hidden_size);
             metal.q4_metal_set_buf(self.ctx, self.sub_in_buf, 0, 0);
             metal.q4_metal_set_buf(self.ctx, self.moe_sorted_rk_buf, 0, 1);
             metal.q4_metal_set_buf(self.ctx, self.moe_tiles_buf, 0, 2);
@@ -864,8 +916,10 @@ pub const Engine = struct {
             metal.q4_metal_set_buf(self.ctx, wb, @intCast(moe.w13.bi_off), 6);
             metal.q4_metal_set_buf(self.ctx, self.moe_act_buf, 0, 7);
             metal.q4_metal_set_bytes(self.ctx, &p_moe, @sizeOf(metal.Q4MoeParams), 8);
+            metal.q4_metal_set_buf(self.ctx, self.xsum_buf, 0, 9);
             metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.moe_w13_nax, Arch.moe_intermediate_size / 32, dyn_tiles, 1, 128, 1, 1);
 
+            self.encodeXsum(self.moe_act_buf, 0, M * @as(u32, Arch.top_k), Arch.moe_intermediate_size);
             metal.q4_metal_set_buf(self.ctx, self.moe_act_buf, 0, 0);
             metal.q4_metal_set_buf(self.ctx, self.moe_sorted_rk_buf, 0, 1);
             metal.q4_metal_set_buf(self.ctx, self.moe_topk_w_buf, 0, 2);
@@ -876,17 +930,20 @@ pub const Engine = struct {
             metal.q4_metal_set_buf(self.ctx, wb, @intCast(moe.w2.bi_off), 7);
             metal.q4_metal_set_buf(self.ctx, self.moe_partial_out_buf, 0, 8);
             metal.q4_metal_set_bytes(self.ctx, &p_moe, @sizeOf(metal.Q4MoeParams), 9);
-            metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.moe_w2_nax, Arch.hidden_size / 32, dyn_tiles, 1, 128, 1, 1);
+            metal.q4_metal_set_buf(self.ctx, self.xsum_buf, 0, 10);
+            metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.moe_w2_nax, Arch.hidden_size / 64, dyn_tiles, 1, 128, 1, 1);
 
             metal.q4_metal_set_buf(self.ctx, self.moe_partial_out_buf, 0, 0);
             metal.q4_metal_set_buf(self.ctx, self.sub_out_buf, 0, 1);
             metal.q4_metal_set_bytes(self.ctx, &p_moe, @sizeOf(metal.Q4MoeParams), 2);
-            metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.moe_sum_k, M, 1, 1, 256, 1, 1);
+            metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.moe_sum_k, M, 8, 1, 256, 1, 1);
         }
 
         // Shared expert + sigmoid(shared_expert_gate)
-        self.encodeQmm(self.sub_in_buf, 0, moe.shared_gate, self.moe_sh_g_buf, 0, M);
-        self.encodeQmm(self.sub_in_buf, 0, moe.shared_up, self.moe_sh_u_buf, 0, M);
+        if (M > 8) self.encodeXsum(self.sub_in_buf, 0, M, Arch.hidden_size);
+        self.encodeQmmEx(self.sub_in_buf, 0, moe.shared_gate, self.moe_sh_g_buf, 0, M, M > 8);
+        self.encodeQmmEx(self.sub_in_buf, 0, moe.shared_up, self.moe_sh_u_buf, 0, M, M > 8);
+        self.encodeQmmEx(self.sub_in_buf, 0, moe.shared_expert_gate, self.moe_sh_gate_buf, 0, M, M > 8);
         const sw_cnt: u32 = M * @as(u32, Arch.shared_expert_intermediate_size);
         metal.q4_metal_set_buf(self.ctx, self.moe_sh_g_buf, 0, 0);
         metal.q4_metal_set_buf(self.ctx, self.moe_sh_u_buf, 0, 1);
@@ -895,7 +952,6 @@ pub const Engine = struct {
         metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.swiglu, (sw_cnt + 255) / 256, 1, 1, 256, 1, 1);
 
         self.encodeQmm(self.moe_sh_act_buf, 0, moe.shared_down, self.moe_sh_out_buf, 0, M);
-        self.encodeQmm(self.sub_in_buf, 0, moe.shared_expert_gate, self.moe_sh_gate_buf, 0, M);
 
         const p_sh = metal.Q4SharedGateAddParams{ .rows = M, .hidden_size = Arch.hidden_size };
         metal.q4_metal_set_buf(self.ctx, self.sub_out_buf, 0, 0);
@@ -1166,10 +1222,11 @@ pub const Engine = struct {
                 const conv_layer_off = @as(usize, desc.gdn_idx) * ms_slots * Arch.gdn_conv_state_len * Arch.gdn_conv_dim * 2;
 
                 metal.q4_metal_begin(self.ctx, 0);
-                self.encodeQmm(self.sub_in_buf, 0, gdn.in_proj_qkv, self.gdn_qkv_buf, 0, rows);
-                self.encodeQmm(self.sub_in_buf, 0, gdn.in_proj_z, self.gdn_z_buf, 0, rows);
-                self.encodeQmm(self.sub_in_buf, 0, gdn.in_proj_a, self.gdn_a_buf, 0, rows);
-                self.encodeQmm(self.sub_in_buf, 0, gdn.in_proj_b, self.gdn_b_buf, 0, rows);
+                if (rows > 8) self.encodeXsum(self.sub_in_buf, 0, rows, Arch.hidden_size);
+                self.encodeQmmEx(self.sub_in_buf, 0, gdn.in_proj_qkv, self.gdn_qkv_buf, 0, rows, rows > 8);
+                self.encodeQmmEx(self.sub_in_buf, 0, gdn.in_proj_z, self.gdn_z_buf, 0, rows, rows > 8);
+                self.encodeQmmEx(self.sub_in_buf, 0, gdn.in_proj_a, self.gdn_a_buf, 0, rows, rows > 8);
+                self.encodeQmmEx(self.sub_in_buf, 0, gdn.in_proj_b, self.gdn_b_buf, 0, rows, rows > 8);
                 out.gdn_qmm_ms += metal.q4_metal_commit_wait(self.ctx);
 
                 metal.q4_metal_begin(self.ctx, 0);
@@ -1257,10 +1314,11 @@ pub const Engine = struct {
                 const idx_blk_off = @as(usize, desc.qsa_idx) * ms_slots * (@as(usize, self.cfg.max_seq_len) / Arch.indexer_compress_ratio) * Arch.indexer_head_dim * 2;
 
                 metal.q4_metal_begin(self.ctx, 0);
-                self.encodeQmm(self.sub_in_buf, 0, qsa.q_proj, self.qsa_qproj_buf, 0, rows);
-                self.encodeQmm(self.sub_in_buf, 0, qsa.k_proj, self.qsa_kproj_buf, 0, rows);
-                self.encodeQmm(self.sub_in_buf, 0, qsa.v_proj, self.qsa_vproj_buf, 0, rows);
-                self.encodeQmm(self.sub_in_buf, 0, qsa.index_qk_proj, self.qsa_idx_qk_buf, 0, rows);
+                if (rows > 8) self.encodeXsum(self.sub_in_buf, 0, rows, Arch.hidden_size);
+                self.encodeQmmEx(self.sub_in_buf, 0, qsa.q_proj, self.qsa_qproj_buf, 0, rows, rows > 8);
+                self.encodeQmmEx(self.sub_in_buf, 0, qsa.k_proj, self.qsa_kproj_buf, 0, rows, rows > 8);
+                self.encodeQmmEx(self.sub_in_buf, 0, qsa.v_proj, self.qsa_vproj_buf, 0, rows, rows > 8);
+                self.encodeQmmEx(self.sub_in_buf, 0, qsa.index_qk_proj, self.qsa_idx_qk_buf, 0, rows, rows > 8);
                 out.qsa_qmm_ms += metal.q4_metal_commit_wait(self.ctx);
 
                 metal.q4_metal_begin(self.ctx, 0);
@@ -1381,31 +1439,42 @@ pub const Engine = struct {
                 .group_size = moe.w13.group_size,
                 .flags = if (self.cfg.exec_mode == .bit_locked) 1 else 0,
             };
-            if (rows <= 8) {
+            if (rows <= 16) {
                 metal.q4_metal_begin(self.ctx, 0);
+                metal.q4_metal_set_buf(self.ctx, self.moe_topk_idx_buf, 0, 0);
+                metal.q4_metal_set_buf(self.ctx, self.moe_decode_map_buf, 0, 1);
+                metal.q4_metal_set_bytes(self.ctx, &p_moe, @sizeOf(metal.Q4MoeParams), 2);
+                metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.moe_decode_map, 1, 1, 1, 128, 1, 1);
+
+                const max_entries: u32 = rows * @as(u32, Arch.top_k);
                 metal.q4_metal_set_buf(self.ctx, self.sub_in_buf, 0, 0);
-                metal.q4_metal_set_buf(self.ctx, self.moe_topk_idx_buf, 0, 1);
+                metal.q4_metal_set_buf(self.ctx, self.moe_decode_map_buf, 0, 1);
                 metal.q4_metal_set_buf(self.ctx, wb, @intCast(moe.w13.w_off), 2);
                 metal.q4_metal_set_buf(self.ctx, wb, @intCast(moe.w13.sc_off), 3);
                 metal.q4_metal_set_buf(self.ctx, wb, @intCast(moe.w13.bi_off), 4);
                 metal.q4_metal_set_buf(self.ctx, self.moe_act_buf, 0, 5);
                 metal.q4_metal_set_bytes(self.ctx, &p_moe, @sizeOf(metal.Q4MoeParams), 6);
-                metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.moe_w13, Arch.moe_intermediate_size / 4, rows * @as(u32, Arch.top_k), 1, 128, 1, 1);
+                metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.moe_w13_decode_shared, Arch.moe_intermediate_size / 4, max_entries, 1, 128, 1, 1);
                 out.moe_w13_ms += metal.q4_metal_commit_wait(self.ctx);
 
                 metal.q4_metal_begin(self.ctx, 0);
                 metal.q4_metal_set_buf(self.ctx, self.moe_act_buf, 0, 0);
-                metal.q4_metal_set_buf(self.ctx, self.moe_topk_idx_buf, 0, 1);
+                metal.q4_metal_set_buf(self.ctx, self.moe_decode_map_buf, 0, 1);
                 metal.q4_metal_set_buf(self.ctx, self.moe_topk_w_buf, 0, 2);
                 metal.q4_metal_set_buf(self.ctx, wb, @intCast(moe.w2.w_off), 3);
                 metal.q4_metal_set_buf(self.ctx, wb, @intCast(moe.w2.sc_off), 4);
                 metal.q4_metal_set_buf(self.ctx, wb, @intCast(moe.w2.bi_off), 5);
-                metal.q4_metal_set_buf(self.ctx, self.sub_out_buf, 0, 6);
+                metal.q4_metal_set_buf(self.ctx, self.moe_partial_out_buf, 0, 6);
                 metal.q4_metal_set_bytes(self.ctx, &p_moe, @sizeOf(metal.Q4MoeParams), 7);
-                metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.moe_w2, Arch.hidden_size / 4, rows, 1, 128, 1, 1);
+                metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.moe_w2_slot_shared, Arch.hidden_size / 4, max_entries, 1, 128, 1, 1);
+
+                metal.q4_metal_set_buf(self.ctx, self.moe_partial_out_buf, 0, 0);
+                metal.q4_metal_set_buf(self.ctx, self.sub_out_buf, 0, 1);
+                metal.q4_metal_set_bytes(self.ctx, &p_moe, @sizeOf(metal.Q4MoeParams), 2);
+                metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.moe_sum_k, rows, 8, 1, 256, 1, 1);
                 out.moe_w2_ms += metal.q4_metal_commit_wait(self.ctx);
             } else {
-                const dyn_tiles: u32 = @min(self.max_moe_tiles, @as(u32, Arch.num_experts) + (rows * @as(u32, Arch.top_k) + 31) / 32);
+                const dyn_tiles: u32 = @min(self.max_moe_tiles, @as(u32, Arch.num_experts) + (rows * @as(u32, Arch.top_k) + 63) / 64);
                 const p_sort = metal.Q4MoeSortParams{
                     .rows = rows,
                     .top_k = Arch.top_k,
@@ -1420,6 +1489,7 @@ pub const Engine = struct {
                 metal.q4_metal_set_bytes(self.ctx, &p_sort, @sizeOf(metal.Q4MoeSortParams), 4);
                 metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.moe_build_tiles, 1, 1, 1, 256, 1, 1);
 
+                self.encodeXsum(self.sub_in_buf, 0, rows, Arch.hidden_size);
                 metal.q4_metal_set_buf(self.ctx, self.sub_in_buf, 0, 0);
                 metal.q4_metal_set_buf(self.ctx, self.moe_sorted_rk_buf, 0, 1);
                 metal.q4_metal_set_buf(self.ctx, self.moe_tiles_buf, 0, 2);
@@ -1429,10 +1499,12 @@ pub const Engine = struct {
                 metal.q4_metal_set_buf(self.ctx, wb, @intCast(moe.w13.bi_off), 6);
                 metal.q4_metal_set_buf(self.ctx, self.moe_act_buf, 0, 7);
                 metal.q4_metal_set_bytes(self.ctx, &p_moe, @sizeOf(metal.Q4MoeParams), 8);
+                metal.q4_metal_set_buf(self.ctx, self.xsum_buf, 0, 9);
                 metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.moe_w13_nax, Arch.moe_intermediate_size / 32, dyn_tiles, 1, 128, 1, 1);
                 out.moe_w13_ms += metal.q4_metal_commit_wait(self.ctx);
 
                 metal.q4_metal_begin(self.ctx, 0);
+                self.encodeXsum(self.moe_act_buf, 0, rows * @as(u32, Arch.top_k), Arch.moe_intermediate_size);
                 metal.q4_metal_set_buf(self.ctx, self.moe_act_buf, 0, 0);
                 metal.q4_metal_set_buf(self.ctx, self.moe_sorted_rk_buf, 0, 1);
                 metal.q4_metal_set_buf(self.ctx, self.moe_topk_w_buf, 0, 2);
@@ -1443,18 +1515,21 @@ pub const Engine = struct {
                 metal.q4_metal_set_buf(self.ctx, wb, @intCast(moe.w2.bi_off), 7);
                 metal.q4_metal_set_buf(self.ctx, self.moe_partial_out_buf, 0, 8);
                 metal.q4_metal_set_bytes(self.ctx, &p_moe, @sizeOf(metal.Q4MoeParams), 9);
-                metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.moe_w2_nax, Arch.hidden_size / 32, dyn_tiles, 1, 128, 1, 1);
+                metal.q4_metal_set_buf(self.ctx, self.xsum_buf, 0, 10);
+                metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.moe_w2_nax, Arch.hidden_size / 64, dyn_tiles, 1, 128, 1, 1);
 
                 metal.q4_metal_set_buf(self.ctx, self.moe_partial_out_buf, 0, 0);
                 metal.q4_metal_set_buf(self.ctx, self.sub_out_buf, 0, 1);
                 metal.q4_metal_set_bytes(self.ctx, &p_moe, @sizeOf(metal.Q4MoeParams), 2);
-                metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.moe_sum_k, rows, 1, 1, 256, 1, 1);
+                metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.moe_sum_k, rows, 8, 1, 256, 1, 1);
                 out.moe_w2_ms += metal.q4_metal_commit_wait(self.ctx);
             }
 
             metal.q4_metal_begin(self.ctx, 0);
-            self.encodeQmm(self.sub_in_buf, 0, moe.shared_gate, self.moe_sh_g_buf, 0, rows);
-            self.encodeQmm(self.sub_in_buf, 0, moe.shared_up, self.moe_sh_u_buf, 0, rows);
+            if (rows > 8) self.encodeXsum(self.sub_in_buf, 0, rows, Arch.hidden_size);
+            self.encodeQmmEx(self.sub_in_buf, 0, moe.shared_gate, self.moe_sh_g_buf, 0, rows, rows > 8);
+            self.encodeQmmEx(self.sub_in_buf, 0, moe.shared_up, self.moe_sh_u_buf, 0, rows, rows > 8);
+            self.encodeQmmEx(self.sub_in_buf, 0, moe.shared_expert_gate, self.moe_sh_gate_buf, 0, rows, rows > 8);
             const sw_cnt: u32 = rows * @as(u32, Arch.shared_expert_intermediate_size);
             metal.q4_metal_set_buf(self.ctx, self.moe_sh_g_buf, 0, 0);
             metal.q4_metal_set_buf(self.ctx, self.moe_sh_u_buf, 0, 1);
@@ -1462,7 +1537,6 @@ pub const Engine = struct {
             metal.q4_metal_set_bytes(self.ctx, &sw_cnt, @sizeOf(u32), 3);
             metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.swiglu, (sw_cnt + 255) / 256, 1, 1, 256, 1, 1);
             self.encodeQmm(self.moe_sh_act_buf, 0, moe.shared_down, self.moe_sh_out_buf, 0, rows);
-            self.encodeQmm(self.sub_in_buf, 0, moe.shared_expert_gate, self.moe_sh_gate_buf, 0, rows);
             const p_sh = metal.Q4SharedGateAddParams{ .rows = rows, .hidden_size = Arch.hidden_size };
             metal.q4_metal_set_buf(self.ctx, self.sub_out_buf, 0, 0);
             metal.q4_metal_set_buf(self.ctx, self.moe_sh_out_buf, 0, 1);

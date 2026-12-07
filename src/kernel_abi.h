@@ -205,4 +205,25 @@ typedef struct Q4ArgmaxParams {
     uint32_t _pad1;
 } Q4ArgmaxParams;
 
+typedef struct Q4XsumParams {
+    uint32_t rows;
+    uint32_t K;
+    uint32_t _pad0;
+    uint32_t _pad1;
+} Q4XsumParams;
+
+typedef struct Q4DecodeExpertEntry {
+    uint16_t expert;
+    uint16_t count;
+    uint8_t slots[16]; // each entry is rk = row * top_k + k (0..127 for M <= 16)
+} Q4DecodeExpertEntry;
+
+typedef struct Q4DecodeExpertMap {
+    uint32_t count;
+    uint32_t _pad0;
+    uint32_t _pad1;
+    uint32_t _pad2;
+    Q4DecodeExpertEntry entries[128];
+} Q4DecodeExpertMap;
+
 #endif // QWEN4MAX_KERNEL_ABI_H

@@ -171,6 +171,20 @@ pub const Q4MoeParams = extern struct {
     flags: u32 = 0,
 };
 
+pub const Q4MoeTileDesc = extern struct {
+    expert_id: u32,
+    start: u32,
+    count: u32,
+    _pad0: u32 = 0,
+};
+
+pub const Q4MoeSortParams = extern struct {
+    rows: u32,
+    top_k: u32,
+    n_experts: u32,
+    max_tiles: u32,
+};
+
 pub const Q4SharedGateAddParams = extern struct {
     rows: u32,
     hidden_size: u32,

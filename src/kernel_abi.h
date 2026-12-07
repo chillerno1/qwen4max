@@ -177,6 +177,20 @@ typedef struct Q4MoeParams {
     uint32_t flags;       // bit 0: bit_locked
 } Q4MoeParams;
 
+typedef struct Q4MoeTileDesc {
+    uint32_t expert_id;
+    uint32_t start;
+    uint32_t count; // 1..32
+    uint32_t _pad0;
+} Q4MoeTileDesc;
+
+typedef struct Q4MoeSortParams {
+    uint32_t rows;
+    uint32_t top_k;       // 8
+    uint32_t n_experts;   // 256
+    uint32_t max_tiles;
+} Q4MoeSortParams;
+
 typedef struct Q4SharedGateAddParams {
     uint32_t rows;
     uint32_t hidden_size; // 2048

@@ -185,6 +185,7 @@ fn runGenerate(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     var max_tokens: u32 = 64;
     var max_ctx: u32 = 8192;
     var use_chat: bool = true;
+    var effort: tokenizer.ReasoningEffort = .off;
     var bit_locked: bool = false;
     var rebuild_cache: bool = false;
 
@@ -202,6 +203,9 @@ fn runGenerate(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
         } else if (std.mem.eql(u8, args[i], "--ctx") and i + 1 < args.len) {
             i += 1;
             max_ctx = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--effort") and i + 1 < args.len) {
+            i += 1;
+            effort = tokenizer.ReasoningEffort.fromString(args[i]) orelse .off;
         } else if (std.mem.eql(u8, args[i], "--raw")) {
             use_chat = false;
         } else if (std.mem.eql(u8, args[i], "--bit-locked")) {
@@ -218,13 +222,10 @@ fn runGenerate(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     var tok = try tokenizer.Tokenizer.loadFromModelDir(allocator, model_dir);
     defer tok.deinit();
 
-    const formatted = if (use_chat)
-        try tokenizer.Tokenizer.formatChatPrompt(allocator, &.{.{ .role = "user", .content = prompt }}, true)
+    const prompt_ids = if (use_chat)
+        try tok.encodeChat(allocator, &.{.{ .role = "user", .content = prompt }}, effort, true)
     else
-        try allocator.dupe(u8, prompt);
-    defer allocator.free(formatted);
-
-    const prompt_ids = try tok.encode(allocator, formatted, true);
+        try tok.encode(allocator, prompt, true);
     defer allocator.free(prompt_ids);
 
     const blk_sz: u32 = @intCast(scheduler.kv_block_tokens);
@@ -352,6 +353,73 @@ fn runBenchBatch(allocator: std.mem.Allocator, args: []const [:0]const u8) !void
     });
 }
 
+fn runProfile(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
+    var model_arg: ?[]const u8 = null;
+    var ctx_len: u32 = 512;
+    var rebuild_cache: bool = false;
+
+    var i: usize = 2;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--model") and i + 1 < args.len) {
+            i += 1;
+            model_arg = args[i];
+        } else if (std.mem.eql(u8, args[i], "--ctx") and i + 1 < args.len) {
+            i += 1;
+            ctx_len = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--rebuild-cache")) {
+            rebuild_cache = true;
+        }
+    }
+
+    const model_dir = try resolveModelDir(model_arg);
+    var lib_buf: [4096]u8 = undefined;
+    const lib_path = try resolveMetallibPath(&lib_buf);
+
+    const max_seq: u32 = @max(ctx_len + 64, 2048);
+    const blk_sz: u32 = @intCast(scheduler.kv_block_tokens);
+    const blks_per_seq: u32 = (max_seq + blk_sz - 1) / blk_sz;
+    var eng = try engine.Engine.init(allocator, lib_path, model_dir, .{
+        .max_slots = 16,
+        .max_seq_len = max_seq,
+        .total_kv_blocks = 16 * blks_per_seq,
+        .prefill_chunk = 512,
+        .force_rebuild_cache = rebuild_cache,
+    });
+    defer eng.deinit();
+
+    const cases = [_]struct { label: []const u8, rows: u32, batched: bool }{
+        .{ .label = "C=1 dec ", .rows = 1, .batched = true },
+        .{ .label = "C=4 dec ", .rows = 4, .batched = true },
+        .{ .label = "C=16 dec", .rows = 16, .batched = true },
+        .{ .label = "512 pf  ", .rows = 512, .batched = false },
+    };
+
+    stdout_print("qwen4max Metal 4.0 Hardware Stage Profile (ctx={d}, BF16 KV):\n", .{ctx_len});
+    stdout_print("  Mode     |  1-CB ms |   tok/s |  PLEcpu |   HC   | GDNqmm | GDNrec | QSAqmm | QSAatn |  Route | MoEW13 |  MoEW2 | Shared | LMhead | Argmax\n", .{});
+    stdout_print("  ---------+----------+---------+---------+--------+--------+--------+--------+--------+--------+--------+--------+--------+--------+-------\n", .{});
+    for (cases) |tc| {
+        const p = try eng.profileStep(tc.rows, ctx_len, tc.batched);
+        const tps = @as(f64, @floatFromInt(tc.rows)) / (@max(p.single_cb_ms, 0.001) / 1000.0);
+        stdout_print("  {s} | {d:8.2} | {d:7.1} | {d:7.2} | {d:6.2} | {d:6.2} | {d:6.2} | {d:6.2} | {d:6.2} | {d:6.2} | {d:6.2} | {d:6.2} | {d:6.2} | {d:6.2} | {d:6.2}\n", .{
+            tc.label,
+            p.single_cb_ms,
+            tps,
+            p.ple_cpu_ms,
+            p.hc_ms,
+            p.gdn_qmm_ms,
+            p.gdn_recur_ms,
+            p.qsa_qmm_ms,
+            p.qsa_attn_ms,
+            p.moe_route_ms,
+            p.moe_w13_ms,
+            p.moe_w2_ms,
+            p.moe_shared_ms,
+            p.lm_head_ms,
+            p.argmax_ms,
+        });
+    }
+}
+
 fn printUsage() void {
     stdout_print(
         \\qwen4max 0.1.0 — Zig + Metal 4.0 (NAX) Engine for Qwen4-35B-A3B
@@ -359,8 +427,9 @@ fn printUsage() void {
         \\Commands:
         \\  bench-hw                                  Measure Metal 4.0 NAX BW, BF16 TFLOP/s, INT8 TOP/s
         \\  inspect     --model <dir>                 Inspect checkpoint GPU trunk vs Host-PLE split
-        \\  generate    --model <dir> --prompt "..."  Run text generation (--chat default, --raw, --bit-locked)
+        \\  generate    --model <dir> --prompt "..."  Run text generation (--effort off|low|high|xhigh, --raw, --bit-locked)
         \\  bench-batch --model <dir> --batch 16      Benchmark C=1..256 continuous batching throughput
+        \\  profile     --model <dir> --ctx 512       Hardware GPU stage profiler (C=1, C=4, C=16, 512 prefill)
         \\
         \\Environment:
         \\  QWEN4MAX_MODEL_DIR                        Default checkpoint directory if --model is omitted
@@ -402,6 +471,10 @@ pub fn main(init: std.process.Init) !void {
     }
     if (std.mem.eql(u8, cmd, "bench-batch")) {
         try runBenchBatch(allocator, args);
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "profile")) {
+        try runProfile(allocator, args);
         return;
     }
 

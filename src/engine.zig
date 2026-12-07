@@ -344,7 +344,8 @@ pub const Engine = struct {
         const gdn_ssm_bytes = Arch.num_gdn_layers * ms * Arch.gdn_num_v_heads * Arch.gdn_v_head_dim * Arch.gdn_k_head_dim * 4;
         const gdn_conv_bytes = Arch.num_gdn_layers * ms * Arch.gdn_conv_state_len * Arch.gdn_conv_dim * 2;
         const ple_conv_bytes = ms * Arch.ple_conv_state_len * Arch.hc_dim * 2;
-        const qsa_kv_bytes = Arch.num_qsa_layers * @as(usize, cfg.total_kv_blocks) * Arch.qsa_num_kv_heads * sched_mod.kv_block_tokens * Arch.qsa_head_dim * 2;
+        const kv_slot_bytes = cfg.kv_mode.slotHeadBytes();
+        const qsa_kv_bytes = Arch.num_qsa_layers * @as(usize, cfg.total_kv_blocks) * Arch.qsa_num_kv_heads * sched_mod.kv_block_tokens * kv_slot_bytes;
         const qsa_idx_raw_bytes = Arch.num_qsa_layers * ms * @as(usize, cfg.max_seq_len) * Arch.indexer_head_dim * 2;
         const qsa_idx_blk_bytes = Arch.num_qsa_layers * ms * (@as(usize, cfg.max_seq_len) / Arch.indexer_compress_ratio) * Arch.indexer_head_dim * 2;
 
@@ -598,7 +599,7 @@ pub const Engine = struct {
         self.scheduler.releaseSlot(slot_id);
     }
 
-    fn syncSlotBlockTable(self: *Engine, slot_id: u16) void {
+    pub fn syncSlotBlockTable(self: *Engine, slot_id: u16) void {
         const slot = &self.scheduler.slots[slot_id];
         const btbl_all: [*]u32 = @ptrCast(@alignCast(metal.q4_metal_buf_ptr(self.block_tables).?));
         const dst = btbl_all + @as(usize, slot_id) * @as(usize, self.max_blocks_per_seq);
@@ -1082,6 +1083,7 @@ pub const Engine = struct {
         M: u32,
         is_batched: bool,
         max_pos: u32,
+        kv_mode: u32,
     ) void {
         const hoist_xs = (M > 4 and !(self.cfg.exec_mode == .bit_locked and M <= 8));
         if (hoist_xs) self.encodeXsum(self.sub_in_buf, 0, M, Arch.hidden_size);
@@ -1100,6 +1102,7 @@ pub const Engine = struct {
             .max_blocks_per_seq = self.max_blocks_per_seq,
             .rope_theta = Arch.rope_theta,
             .eps = Arch.rms_norm_eps,
+            .kv_mode = kv_mode,
         };
         metal.q4_metal_set_buf(self.ctx, self.qsa_qproj_buf, 0, 0);
         metal.q4_metal_set_buf(self.ctx, self.qsa_kproj_buf, 0, 1);
@@ -1168,9 +1171,10 @@ pub const Engine = struct {
             .max_sel_blocks = Arch.indexer_block_topk + 1,
             .token_budget = Arch.indexer_budget,
             .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(Arch.qsa_head_dim))),
+            .kv_mode = kv_mode,
             .flags = base_flags,
         };
-        if (!is_batched and M >= 16 and is_dense_only) {
+        if (kv_mode == 0 and !is_batched and M >= 16 and is_dense_only) {
             metal.q4_metal_set_buf(self.ctx, self.qsa_q_buf, 0, 0);
             metal.q4_metal_set_buf(self.ctx, self.qsa_gate_buf, 0, 1);
             metal.q4_metal_set_buf(self.ctx, k_pool, kv_layer_off, 2);
@@ -1223,7 +1227,8 @@ pub const Engine = struct {
 
     inline fn encodeQsaLayer(self: *const Engine, qsa: weights_mod.QsaLayerRef, qsa_idx: u8, M: u32, is_batched: bool, max_pos: u32) void {
         const ms: usize = self.cfg.max_slots;
-        const kv_layer_off = @as(usize, qsa_idx) * @as(usize, self.cfg.total_kv_blocks) * Arch.qsa_num_kv_heads * sched_mod.kv_block_tokens * Arch.qsa_head_dim * 2;
+        const kv_slot_bytes = self.cfg.kv_mode.slotHeadBytes();
+        const kv_layer_off = @as(usize, qsa_idx) * @as(usize, self.cfg.total_kv_blocks) * Arch.qsa_num_kv_heads * sched_mod.kv_block_tokens * kv_slot_bytes;
         const idx_raw_off = @as(usize, qsa_idx) * ms * @as(usize, self.cfg.max_seq_len) * Arch.indexer_head_dim * 2;
         const idx_blk_off = @as(usize, qsa_idx) * ms * (@as(usize, self.cfg.max_seq_len) / Arch.indexer_compress_ratio) * Arch.indexer_head_dim * 2;
         self.encodeQsaLayerCustom(
@@ -1243,6 +1248,7 @@ pub const Engine = struct {
             M,
             is_batched,
             max_pos,
+            @intFromEnum(self.cfg.kv_mode),
         );
     }
 
@@ -1274,9 +1280,9 @@ pub const Engine = struct {
         self.encodeMoeRouteWithBuf(self.weights.gpu_buf, moe, M);
     }
 
-    fn encodeArgmaxTo(self: *const Engine, rows: u32, dst_buf: *metal.Q4MetalBuf, dst_off: usize) void {
+    fn encodeArgmaxFromTo(self: *const Engine, logits_off: usize, rows: u32, dst_buf: *metal.Q4MetalBuf, dst_off: usize) void {
         const p_arg = metal.Q4ArgmaxParams{ .rows = rows, .vocab_size = Arch.vocab_size };
-        metal.q4_metal_set_buf(self.ctx, self.logits_buf, 0, 0);
+        metal.q4_metal_set_buf(self.ctx, self.logits_buf, logits_off, 0);
         metal.q4_metal_set_buf(self.ctx, self.argmax_val_buf, 0, 1);
         metal.q4_metal_set_buf(self.ctx, self.argmax_idx_buf, 0, 2);
         metal.q4_metal_set_bytes(self.ctx, &p_arg, @sizeOf(metal.Q4ArgmaxParams), 3);
@@ -1287,6 +1293,10 @@ pub const Engine = struct {
         metal.q4_metal_set_buf(self.ctx, dst_buf, dst_off, 2);
         metal.q4_metal_set_bytes(self.ctx, &p_arg, @sizeOf(metal.Q4ArgmaxParams), 3);
         metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.argmax_stage2, rows, 1, 1, 256, 1, 1);
+    }
+
+    inline fn encodeArgmaxTo(self: *const Engine, rows: u32, dst_buf: *metal.Q4MetalBuf, dst_off: usize) void {
+        self.encodeArgmaxFromTo(0, rows, dst_buf, dst_off);
     }
 
     inline fn encodeArgmax(self: *const Engine, rows: u32) void {
@@ -1749,6 +1759,7 @@ pub const Engine = struct {
             M,
             false,
             max_pos,
+            0,
         );
         self.encodeHyperConnInjectRmsWithBuf(mwb, mw.mlp_hc, M);
         self.encodeHyperConnReadBodyWithBuf(mwb, mw.mlp_hc, M, true);
@@ -1770,8 +1781,9 @@ pub const Engine = struct {
 
             self.encodeHyperConnReadBodyWithBuf(mwb, mw.final_hc, M, false);
             const x_off: usize = @as(usize, M - 1) * Arch.hidden_size * 2;
-            self.encodeQmm(self.sub_in_buf, x_off, self.weights.manifest.lm_head, self.logits_buf, 0, 1);
-            self.encodeArgmaxTo(1, m.draft_toks_buf, draft_off);
+            const mtp_logits_off: usize = (max_spec_verify - 1) * Arch.vocab_size * 2;
+            self.encodeQmm(self.sub_in_buf, x_off, self.weights.manifest.lm_head, self.logits_buf, mtp_logits_off, 1);
+            self.encodeArgmaxFromTo(mtp_logits_off, 1, m.draft_toks_buf, draft_off);
         } else {
             self.encodeHyperConnInject(M);
         }
@@ -2249,6 +2261,97 @@ pub const Engine = struct {
         };
     }
 
+    /// Flush any pending deferred rollback on `slot_id` and guarantee its recurrent state lives on bank 0
+    /// (required before transitioning a speculative C=1 slot into C>=2 continuous batching or snapshotting state).
+    pub fn ensureSlotOnBank0(self: *Engine, slot_id: u16) void {
+        if (self.pending_rollback.active and self.pending_rollback.slot_id == slot_id) {
+            metal.q4_metal_begin(self.ctx, 0);
+            self.encodePendingRollback();
+            _ = metal.q4_metal_commit_wait(self.ctx);
+        }
+        if (self.slot_state_bank[slot_id] == 1) {
+            const s: usize = slot_id;
+            const ms: usize = self.cfg.max_slots;
+            const gdn_slot_bytes = Arch.gdn_num_v_heads * Arch.gdn_v_head_dim * Arch.gdn_k_head_dim * 4;
+            const gdn_conv_slot_bytes = Arch.gdn_conv_state_len * Arch.gdn_conv_dim * 2;
+            const ple_slot_bytes = Arch.ple_conv_state_len * Arch.hc_dim * 2;
+
+            const ssm0: [*]u8 = @ptrCast(metal.q4_metal_buf_ptr(self.gdn_ssm_state[0].?).?);
+            const ssm1: [*]const u8 = @ptrCast(metal.q4_metal_buf_ptr(self.gdn_ssm_state[1].?).?);
+            const conv0: [*]u8 = @ptrCast(metal.q4_metal_buf_ptr(self.gdn_conv_state[0].?).?);
+            const conv1: [*]const u8 = @ptrCast(metal.q4_metal_buf_ptr(self.gdn_conv_state[1].?).?);
+            for (0..Arch.num_gdn_layers) |gi| {
+                const off_s = (gi * ms + s) * gdn_slot_bytes;
+                @memcpy(ssm0[off_s .. off_s + gdn_slot_bytes], ssm1[off_s .. off_s + gdn_slot_bytes]);
+                const off_c = (gi * ms + s) * gdn_conv_slot_bytes;
+                @memcpy(conv0[off_c .. off_c + gdn_conv_slot_bytes], conv1[off_c .. off_c + gdn_conv_slot_bytes]);
+            }
+            const ple0: [*]u8 = @ptrCast(metal.q4_metal_buf_ptr(self.ple_conv_state[0].?).?);
+            const ple1: [*]const u8 = @ptrCast(metal.q4_metal_buf_ptr(self.ple_conv_state[1].?).?);
+            @memcpy(ple0[s * ple_slot_bytes .. (s + 1) * ple_slot_bytes], ple1[s * ple_slot_bytes .. (s + 1) * ple_slot_bytes]);
+            self.slot_state_bank[slot_id] = 0;
+        }
+    }
+
+    /// Flush deferred speculative rollback, pending DFlash2 context KV append, and bank-1 -> bank-0 state.
+    pub fn flushPendingSpec(self: *Engine, slot_id: u16) void {
+        self.ensureSlotOnBank0(slot_id);
+        if (self.pending_dflash_ctx.len > 0 and self.pending_dflash_ctx.slot_id == slot_id) {
+            self.stagePendingDflashCtxPositions();
+            metal.q4_metal_begin(self.ctx, 0);
+            self.encodePendingDflashCtx();
+            _ = metal.q4_metal_commit_wait(self.ctx);
+        }
+    }
+
+    /// Overwrite MTP KV at `boundary_pos` (`P - 1`) with `(next_tok, last_target_hc)` when extending a cached prefix.
+    pub fn patchMtpBoundaryToken(
+        self: *Engine,
+        slot_id: u16,
+        boundary_pos: u32,
+        next_tok: u32,
+        last_target_hc_bytes: []const u8,
+    ) void {
+        const m = &(self.mtp orelse return);
+        const pos_off_u: u32 = @intCast(@max(m.pos_offset, 0));
+        const tok_p: [*]u32 = @ptrCast(@alignCast(metal.q4_metal_buf_ptr(self.token_ids_buf).?));
+        const sl_p: [*]u32 = @ptrCast(@alignCast(metal.q4_metal_buf_ptr(self.slot_ids_buf).?));
+        const pos_p: [*]u32 = @ptrCast(@alignCast(metal.q4_metal_buf_ptr(self.token_pos_buf).?));
+        const hc_p: [*]u8 = @ptrCast(metal.q4_metal_buf_ptr(self.mtp_hc_hidden_buf.?).?);
+        tok_p[0] = next_tok;
+        sl_p[0] = slot_id;
+        pos_p[0] = boundary_pos + pos_off_u;
+        @memcpy(hc_p[0 .. Arch.hc_dim * 2], last_target_hc_bytes[0 .. Arch.hc_dim * 2]);
+
+        metal.q4_metal_begin(self.ctx, 0);
+        self.encodeMtpForward(
+            self.token_ids_buf,
+            0,
+            self.mtp_hc_hidden_buf.?,
+            0,
+            self.slot_ids_buf,
+            0,
+            self.token_pos_buf,
+            0,
+            1,
+            boundary_pos + pos_off_u,
+            null,
+        );
+        _ = metal.q4_metal_commit_wait(self.ctx);
+        m.has_first_draft = false;
+        m.pending_extend_len = 0;
+    }
+
+    /// Return byte slice of the last captured target 4-stream HC hidden state row (`[8192]` BF16) after `prefillSlot`.
+    pub fn lastCapturedMtpHcRow(self: *const Engine, last_chunk_rows: usize) ?[]const u8 {
+        const buf = self.mtp_hc_hidden_buf orelse return null;
+        if (last_chunk_rows == 0) return null;
+        const p: [*]const u8 = @ptrCast(metal.q4_metal_buf_ptr(buf).?);
+        const row_bytes = Arch.hc_dim * 2;
+        const off = (last_chunk_rows - 1) * row_bytes;
+        return p[off .. off + row_bytes];
+    }
+
     /// True continuous-batching decode step across `C = active_slots.len` simultaneous sequences (`1..max_slots`).
     pub fn decodeBatch(
         self: *Engine,
@@ -2259,6 +2362,10 @@ pub const Engine = struct {
         const C = active_slots.len;
         if (C == 0 or C > self.cfg.max_slots or input_tokens.len != C or out_next_tokens.len != C) {
             return error.InvalidBatchArgs;
+        }
+
+        if (C > 1) {
+            for (active_slots) |sid| self.ensureSlotOnBank0(sid);
         }
 
         const tok_p: [*]u32 = @ptrCast(@alignCast(metal.q4_metal_buf_ptr(self.token_ids_buf).?));
@@ -2551,7 +2658,9 @@ pub const Engine = struct {
                 out.gdn_qmm_ms += metal.q4_metal_commit_wait(self.ctx);
             } else {
                 const qsa = lw.qsa;
-                const kv_layer_off = @as(usize, desc.qsa_idx) * @as(usize, self.cfg.total_kv_blocks) * Arch.qsa_num_kv_heads * sched_mod.kv_block_tokens * Arch.qsa_head_dim * 2;
+                const kv_mode_u: u32 = @intFromEnum(self.cfg.kv_mode);
+                const kv_slot_bytes = self.cfg.kv_mode.slotHeadBytes();
+                const kv_layer_off = @as(usize, desc.qsa_idx) * @as(usize, self.cfg.total_kv_blocks) * Arch.qsa_num_kv_heads * sched_mod.kv_block_tokens * kv_slot_bytes;
                 const idx_raw_off = @as(usize, desc.qsa_idx) * ms_slots * @as(usize, self.cfg.max_seq_len) * Arch.indexer_head_dim * 2;
                 const idx_blk_off = @as(usize, desc.qsa_idx) * ms_slots * (@as(usize, self.cfg.max_seq_len) / Arch.indexer_compress_ratio) * Arch.indexer_head_dim * 2;
 
@@ -2575,6 +2684,7 @@ pub const Engine = struct {
                     .max_blocks_per_seq = self.max_blocks_per_seq,
                     .rope_theta = Arch.rope_theta,
                     .eps = Arch.rms_norm_eps,
+                    .kv_mode = kv_mode_u,
                 };
                 metal.q4_metal_set_buf(self.ctx, self.qsa_qproj_buf, 0, 0);
                 metal.q4_metal_set_buf(self.ctx, self.qsa_kproj_buf, 0, 1);
@@ -2643,9 +2753,10 @@ pub const Engine = struct {
                     .max_sel_blocks = Arch.indexer_block_topk + 1,
                     .token_budget = Arch.indexer_budget,
                     .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(Arch.qsa_head_dim))),
+                    .kv_mode = kv_mode_u,
                     .flags = base_flags,
                 };
-                if (!is_batched and rows >= 16 and is_dense_only) {
+                if (kv_mode_u == 0 and !is_batched and rows >= 16 and is_dense_only) {
                     metal.q4_metal_set_buf(self.ctx, self.qsa_q_buf, 0, 0);
                     metal.q4_metal_set_buf(self.ctx, self.qsa_gate_buf, 0, 1);
                     metal.q4_metal_set_buf(self.ctx, self.qsa_k_pool, kv_layer_off, 2);

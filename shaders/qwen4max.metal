@@ -2074,6 +2074,81 @@ inline void apply_neox_partial_rope_pair(
 // writes `q_out`, `gate_out`, and appends K/V into paged BF16 KV pool!
 // Stride-32 register layout puts `(lane, lane + 32)` directly in `(v[0], v[1])` for barrier-free RoPE!
 // Grid: (n_heads + n_kv_heads = 18, n_tokens, 1), TG: (32, 1, 1)
+inline void q4_store_kv_slot_32(
+    device uint8_t* pool_bytes,
+    size_t slot_idx,
+    uint kv_mode,
+    thread const float (&vals)[8],
+    uint lane
+) {
+    if (kv_mode == 0u) {
+        device bfloat* dst = (device bfloat*)(pool_bytes + slot_idx * 512ul);
+        #pragma unroll
+        for (uint j = 0u; j < 8u; ++j) {
+            dst[lane + j * 32u] = bfloat(vals[j]);
+        }
+    } else if (kv_mode == 1u) {
+        device uint8_t* base = pool_bytes + slot_idx * 272ul;
+        device int8_t* q_dst = (device int8_t*)base;
+        device half* sc_dst = (device half*)(base + 256u);
+        #pragma unroll
+        for (uint j = 0u; j < 8u; ++j) {
+            const float x = vals[j];
+            const float amax = simd_max(metal::fabs(x));
+            const float sc = amax * (1.0f / 127.0f);
+            const float inv = (amax > 1e-8f) ? (127.0f / amax) : 0.0f;
+            q_dst[j * 32u + lane] = int8_t(metal::clamp(metal::rint(x * inv), -127.0f, 127.0f));
+            if (lane == 0u) sc_dst[j] = half(sc);
+        }
+    } else {
+        device uint8_t* base = pool_bytes + slot_idx * 160ul;
+        device uint8_t* q_dst = base;
+        device half2* sb_dst = (device half2*)(base + 128u);
+        #pragma unroll
+        for (uint j = 0u; j < 8u; ++j) {
+            const float x = vals[j];
+            const float mn = simd_min(x);
+            const float mx = simd_max(x);
+            const float rng = mx - mn;
+            const float sc = rng * (1.0f / 15.0f);
+            const float inv = (rng > 1e-8f) ? (15.0f / rng) : 0.0f;
+            const uint q_self = uint(metal::clamp(metal::rint((x - mn) * inv), 0.0f, 15.0f));
+            const uint q_peer = simd_shuffle_xor(q_self, 1u);
+            if ((lane & 1u) == 0u) {
+                q_dst[j * 16u + (lane >> 1)] = uint8_t(q_self | (q_peer << 4));
+            }
+            if (lane == 0u) sb_dst[j] = half2(half(sc), half(mn));
+        }
+    }
+}
+
+inline void q4_load_kv_slot8(
+    const device uint8_t* pool_bytes,
+    size_t slot_idx,
+    uint kv_mode,
+    uint lane,
+    thread float4& out_a,
+    thread float4& out_b
+) {
+    if (kv_mode == 0u) {
+        const uint4 u = *(const device uint4*)(pool_bytes + slot_idx * 512ul + size_t(lane) * 16ul);
+        out_a = float4(as_type<bfloat4>(u.xy));
+        out_b = float4(as_type<bfloat4>(u.zw));
+    } else if (kv_mode == 1u) {
+        const device uint8_t* base = pool_bytes + slot_idx * 272ul;
+        const float sc = float(((const device half*)(base + 256u))[lane >> 2]);
+        const uint2 u = *(const device uint2*)(base + size_t(lane) * 8ul);
+        out_a = float4(as_type<char4>(u.x)) * sc;
+        out_b = float4(as_type<char4>(u.y)) * sc;
+    } else {
+        const device uint8_t* base = pool_bytes + slot_idx * 160ul;
+        const float2 sb = float2(((const device half2*)(base + 128u))[lane >> 2]);
+        const uint32_t w = *(const device uint32_t*)(base + size_t(lane) * 4ul);
+        out_a = fma(float4(float(w & 15u), float((w >> 4) & 15u), float((w >> 8) & 15u), float((w >> 12) & 15u)), sb.x, sb.y);
+        out_b = fma(float4(float((w >> 16) & 15u), float((w >> 20) & 15u), float((w >> 24) & 15u), float((w >> 28) & 15u)), sb.x, sb.y);
+    }
+}
+
 kernel void q4_qsa_qk_rope_append(
     const device bfloat* q_proj_out [[buffer(0)]],   // [M, 8192] (per head: 256 Q then 256 gate)
     const device bfloat* k_proj_out [[buffer(1)]],   // [M, 512]
@@ -2082,8 +2157,8 @@ kernel void q4_qsa_qk_rope_append(
     const device bfloat* k_norm_w [[buffer(4)]],     // [256] (already 1+w folded)
     device bfloat* q_out [[buffer(5)]],              // [M, 16, 256]
     device bfloat* gate_out [[buffer(6)]],           // [M, 16, 256]
-    device bfloat* k_pool [[buffer(7)]],             // [total_blocks, 2, 16, 256]
-    device bfloat* v_pool [[buffer(8)]],             // [total_blocks, 2, 16, 256]
+    device bfloat* k_pool [[buffer(7)]],             // [total_blocks, 2, 16, slot_bytes]
+    device bfloat* v_pool [[buffer(8)]],             // [total_blocks, 2, 16, slot_bytes]
     const device uint32_t* slot_ids [[buffer(9)]],   // [M]
     const device uint32_t* token_pos [[buffer(10)]], // [M]
     const device uint32_t* block_tables [[buffer(11)]], // [max_slots, max_blocks_per_seq]
@@ -2137,30 +2212,27 @@ kernel void q4_qsa_qk_rope_append(
 
         const device bfloat* k_src = k_proj_out + (size_t(row) * size_t(p.n_kv_heads) + kvh) * size_t(D);
         const device bfloat* v_src = v_proj_out + (size_t(row) * size_t(p.n_kv_heads) + kvh) * size_t(D);
-        const size_t kv_dst_off = ((size_t(phys_blk) * size_t(p.n_kv_heads) + kvh) * size_t(p.kv_block_tokens) + blk_off) * size_t(D);
-        device bfloat* k_dst = k_pool + kv_dst_off;
-        device bfloat* v_dst = v_pool + kv_dst_off;
+        const size_t slot_idx = (size_t(phys_blk) * size_t(p.n_kv_heads) + kvh) * size_t(p.kv_block_tokens) + blk_off;
 
-        float v[8];
+        float kv[8];
+        float vv[8];
         float sq = 0.0f;
         #pragma unroll
         for (uint j = 0u; j < 8u; ++j) {
             const uint d = lane + j * 32u;
             const float x = float(k_src[d]);
-            v[j] = x;
+            kv[j] = x;
             sq = fma(x, x, sq);
-            v_dst[d] = v_src[d];
+            vv[j] = float(v_src[d]);
         }
         const float inv_rms = rsqrt(simd_sum(sq) / float(D) + p.eps);
         #pragma unroll
         for (uint j = 0u; j < 8u; ++j) {
-            v[j] = v[j] * inv_rms * float(k_norm_w[lane + j * 32u]);
+            kv[j] = kv[j] * inv_rms * float(k_norm_w[lane + j * 32u]);
         }
-        apply_neox_partial_rope_pair(v[0], v[1], lane, p.rotary_dim, pos, p.rope_theta);
-        #pragma unroll
-        for (uint j = 0u; j < 8u; ++j) {
-            k_dst[lane + j * 32u] = bfloat(v[j]);
-        }
+        apply_neox_partial_rope_pair(kv[0], kv[1], lane, p.rotary_dim, pos, p.rope_theta);
+        q4_store_kv_slot_32((device uint8_t*)k_pool, slot_idx, p.kv_mode, kv, lane);
+        q4_store_kv_slot_32((device uint8_t*)v_pool, slot_idx, p.kv_mode, vv, lane);
     }
 }
 
@@ -2453,25 +2525,27 @@ kernel void q4_qsa_attn_paged(
 
         const uint phys_blk = btbl[kv_pos / p.kv_block_tokens];
         const uint blk_off = kv_pos % p.kv_block_tokens;
-        const size_t kv_off = ((size_t(phys_blk) * size_t(p.n_kv_heads) + kvh) * size_t(p.kv_block_tokens) + blk_off) * size_t(D);
-        const device bfloat* kp = k_pool + kv_off + lane * 8u;
-        const device bfloat* vp = v_pool + kv_off + lane * 8u;
+        const size_t slot_idx = (size_t(phys_blk) * size_t(p.n_kv_heads) + kvh) * size_t(p.kv_block_tokens) + blk_off;
 
-        float partial = 0.0f;
-        #pragma unroll
-        for (uint j = 0; j < 8u; ++j) {
-            partial = fma(q_reg[j], float(kp[j]), partial);
-        }
-        const float score = simd_sum(partial);
+        float4 ka, kb, va, vb;
+        q4_load_kv_slot8((const device uint8_t*)k_pool, slot_idx, p.kv_mode, lane, ka, kb);
+        const float4 qa = float4(q_reg[0], q_reg[1], q_reg[2], q_reg[3]);
+        const float4 qb = float4(q_reg[4], q_reg[5], q_reg[6], q_reg[7]);
+        const float score = simd_sum(dot(qa, ka) + dot(qb, kb));
         const float m_new = max(m_sg, score);
         const float alpha = (m_sg == -INFINITY) ? 0.0f : metal::exp(m_sg - m_new);
         const float p_w = metal::exp(score - m_new);
         l_sg = l_sg * alpha + p_w;
         m_sg = m_new;
-        #pragma unroll
-        for (uint j = 0; j < 8u; ++j) {
-            acc[j] = fma(p_w, float(vp[j]), acc[j] * alpha);
-        }
+        q4_load_kv_slot8((const device uint8_t*)v_pool, slot_idx, p.kv_mode, lane, va, vb);
+        acc[0] = fma(p_w, va.x, acc[0] * alpha);
+        acc[1] = fma(p_w, va.y, acc[1] * alpha);
+        acc[2] = fma(p_w, va.z, acc[2] * alpha);
+        acc[3] = fma(p_w, va.w, acc[3] * alpha);
+        acc[4] = fma(p_w, vb.x, acc[4] * alpha);
+        acc[5] = fma(p_w, vb.y, acc[5] * alpha);
+        acc[6] = fma(p_w, vb.z, acc[6] * alpha);
+        acc[7] = fma(p_w, vb.w, acc[7] * alpha);
     }
 
     // Deterministic cross-simdgroup merge (4 simdgroups -> 1)
@@ -2818,17 +2892,14 @@ kernel void q4_qsa_attn_gqa8_splitk(
 
         const uint phys_blk = btbl[kv_pos / p.kv_block_tokens];
         const uint blk_off = kv_pos % p.kv_block_tokens;
-        const size_t kv_off = ((size_t(phys_blk) * size_t(p.n_kv_heads) + kvh) * size_t(p.kv_block_tokens) + blk_off) * size_t(D) + d0;
+        const size_t slot_idx = (size_t(phys_blk) * size_t(p.n_kv_heads) + kvh) * size_t(p.kv_block_tokens) + blk_off;
 
-        const uint4 ku = *(const device uint4*)(k_pool + kv_off);
-        const float4 ka = float4(as_type<bfloat4>(ku.xy));
-        const float4 kb = float4(as_type<bfloat4>(ku.zw));
+        float4 ka, kb, va, vb;
+        q4_load_kv_slot8((const device uint8_t*)k_pool, slot_idx, p.kv_mode, lane, ka, kb);
         const float sc0 = simd_sum(dot(q0_a, ka) + dot(q0_b, kb));
         const float sc1 = simd_sum(dot(q1_a, ka) + dot(q1_b, kb));
 
-        const uint4 vu = *(const device uint4*)(v_pool + kv_off);
-        const float4 va = float4(as_type<bfloat4>(vu.xy));
-        const float4 vb = float4(as_type<bfloat4>(vu.zw));
+        q4_load_kv_slot8((const device uint8_t*)v_pool, slot_idx, p.kv_mode, lane, va, vb);
 
         {
             const float mn = max(m0, sc0);

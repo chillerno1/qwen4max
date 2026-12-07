@@ -2505,3 +2505,218 @@ test "GPU vs CPU parity: Milestone 3 Top-16 Exact + CandidateSelector Walk + MTP
         }
     }
 }
+
+test "GPU vs GPU parity: Q8 and Q4 paged QSA KV compression vs BF16 (append + paged + splitk)" {
+    const ctx = try openTestMetal();
+    defer c.q4_metal_free(ctx);
+
+    const k_prep = c.q4_metal_get_kernel(ctx, "q4_qsa_qk_rope_append");
+    const k_paged = c.q4_metal_get_kernel(ctx, "q4_qsa_attn_paged");
+    const k_splitk = c.q4_metal_get_kernel(ctx, "q4_qsa_attn_gqa8_splitk");
+    const k_comb = c.q4_metal_get_kernel(ctx, "q4_qsa_attn_combine");
+    try std.testing.expect(k_prep >= 0 and k_paged >= 0 and k_splitk >= 0 and k_comb >= 0);
+
+    const T: u32 = 36; // spans 3 KV blocks of 16 tokens
+    const H: u32 = 16;
+    const KVH: u32 = 2;
+    const D: u32 = 256;
+    const blk_toks: u32 = 16;
+    const num_blks: u32 = 4;
+
+    const qproj_b = c.q4_metal_alloc_shared(ctx, T * H * 2 * D * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(qproj_b);
+    const kproj_b = c.q4_metal_alloc_shared(ctx, T * KVH * D * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(kproj_b);
+    const vproj_b = c.q4_metal_alloc_shared(ctx, T * KVH * D * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(vproj_b);
+    const qn_b = c.q4_metal_alloc_shared(ctx, D * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(qn_b);
+    const kn_b = c.q4_metal_alloc_shared(ctx, D * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(kn_b);
+    const q_b = c.q4_metal_alloc_shared(ctx, T * H * D * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(q_b);
+    const g_b = c.q4_metal_alloc_shared(ctx, T * H * D * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(g_b);
+    const sl_b = c.q4_metal_alloc_shared(ctx, T * 4) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(sl_b);
+    const pos_b = c.q4_metal_alloc_shared(ctx, T * 4) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(pos_b);
+    const btbl_b = c.q4_metal_alloc_shared(ctx, num_blks * 4) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(btbl_b);
+    const sel_b = c.q4_metal_alloc_shared(ctx, T * 4) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(sel_b);
+    const spl_o = c.q4_metal_alloc_shared(ctx, 16 * H * 8 * D * 4) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(spl_o);
+    const spl_ml = c.q4_metal_alloc_shared(ctx, 16 * H * 8 * 8) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(spl_ml);
+
+    const qpp: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(qproj_b).?));
+    const kpp: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(kproj_b).?));
+    const vpp: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(vproj_b).?));
+    const qnp: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(qn_b).?));
+    const knp: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(kn_b).?));
+    const slp: [*]u32 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(sl_b).?));
+    const posp: [*]u32 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(pos_b).?));
+    const btp: [*]u32 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(btbl_b).?));
+    for (0..T * H * 2 * D) |i| qpp[i] = f32ToBf16(deterministicVal(i + 1) * 0.7);
+    for (0..T * KVH * D) |i| {
+        kpp[i] = f32ToBf16(deterministicVal(i + 101) * 0.8);
+        vpp[i] = f32ToBf16(deterministicVal(i + 701) * 0.9);
+    }
+    for (0..D) |d| {
+        qnp[d] = f32ToBf16(1.0 + 0.1 * deterministicVal(d + 3));
+        knp[d] = f32ToBf16(1.0 + 0.1 * deterministicVal(d + 19));
+    }
+    for (0..T) |t| {
+        slp[t] = 0;
+        posp[t] = @intCast(t);
+    }
+    // Non-identity physical block order to test paged addressing
+    btp[0] = 2;
+    btp[1] = 0;
+    btp[2] = 3;
+    btp[3] = 1;
+
+    var ref_paged: [T * H * D]f32 = undefined;
+    var ref_splitk: [H * D]f32 = undefined;
+
+    const modes = [_]struct { mode: u32, slot_bytes: usize, max_tol: f32 }{
+        .{ .mode = 0, .slot_bytes = 512, .max_tol = 0.0 },
+        .{ .mode = 1, .slot_bytes = 272, .max_tol = 0.015 },
+        .{ .mode = 2, .slot_bytes = 160, .max_tol = 0.09 },
+    };
+
+    const out_paged = c.q4_metal_alloc_shared(ctx, T * H * D * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(out_paged);
+    const out_splitk = c.q4_metal_alloc_shared(ctx, H * D * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(out_splitk);
+
+    for (modes) |mc| {
+        const pool_bytes = @as(usize, num_blks) * KVH * blk_toks * mc.slot_bytes;
+        const kp_b = c.q4_metal_alloc_shared(ctx, pool_bytes) orelse return error.AllocFailed;
+        defer c.q4_metal_buf_free(kp_b);
+        const vp_b = c.q4_metal_alloc_shared(ctx, pool_bytes) orelse return error.AllocFailed;
+        defer c.q4_metal_buf_free(vp_b);
+
+        const p_prep = c.Q4QsaPrepParams{
+            .n_tokens = T,
+            .n_heads = H,
+            .n_kv_heads = KVH,
+            .head_dim = D,
+            .rotary_dim = 64,
+            .kv_block_tokens = blk_toks,
+            .max_blocks_per_seq = num_blks,
+            .rope_theta = 10_000_000.0,
+            .eps = 1e-6,
+            .kv_mode = mc.mode,
+        };
+        const p_paged = c.Q4QsaAttnParams{
+            .n_tokens = T,
+            .n_heads = H,
+            .n_kv_heads = KVH,
+            .head_dim = D,
+            .kv_block_tokens = blk_toks,
+            .max_blocks_per_seq = num_blks,
+            .compress_ratio = 4,
+            .max_sel_blocks = 513,
+            .token_budget = 2048,
+            .scale = 1.0 / 16.0,
+            .kv_mode = mc.mode,
+            .flags = 2, // dense-only
+        };
+        const p_split = c.Q4QsaAttnParams{
+            .n_tokens = 1,
+            .n_heads = H,
+            .n_kv_heads = KVH,
+            .head_dim = D,
+            .kv_block_tokens = blk_toks,
+            .max_blocks_per_seq = num_blks,
+            .compress_ratio = 4,
+            .max_sel_blocks = 513,
+            .token_budget = 2048,
+            .scale = 1.0 / 16.0,
+            .kv_mode = mc.mode,
+            .flags = 2 | (4 << 8), // dense-only, 4 splits
+        };
+
+        c.q4_metal_begin(ctx, 0);
+        c.q4_metal_set_buf(ctx, qproj_b, 0, 0);
+        c.q4_metal_set_buf(ctx, kproj_b, 0, 1);
+        c.q4_metal_set_buf(ctx, vproj_b, 0, 2);
+        c.q4_metal_set_buf(ctx, qn_b, 0, 3);
+        c.q4_metal_set_buf(ctx, kn_b, 0, 4);
+        c.q4_metal_set_buf(ctx, q_b, 0, 5);
+        c.q4_metal_set_buf(ctx, g_b, 0, 6);
+        c.q4_metal_set_buf(ctx, kp_b, 0, 7);
+        c.q4_metal_set_buf(ctx, vp_b, 0, 8);
+        c.q4_metal_set_buf(ctx, sl_b, 0, 9);
+        c.q4_metal_set_buf(ctx, pos_b, 0, 10);
+        c.q4_metal_set_buf(ctx, btbl_b, 0, 11);
+        c.q4_metal_set_bytes(ctx, &p_prep, @sizeOf(c.Q4QsaPrepParams), 12);
+        c.q4_metal_dispatch_threadgroups(ctx, k_prep, H + KVH, T, 1, 32, 1, 1);
+
+        // Test paged attention over all T rows
+        c.q4_metal_set_buf(ctx, q_b, 0, 0);
+        c.q4_metal_set_buf(ctx, g_b, 0, 1);
+        c.q4_metal_set_buf(ctx, kp_b, 0, 2);
+        c.q4_metal_set_buf(ctx, vp_b, 0, 3);
+        c.q4_metal_set_buf(ctx, sl_b, 0, 4);
+        c.q4_metal_set_buf(ctx, pos_b, 0, 5);
+        c.q4_metal_set_buf(ctx, btbl_b, 0, 6);
+        c.q4_metal_set_buf(ctx, sel_b, 0, 7);
+        c.q4_metal_set_buf(ctx, sel_b, 0, 8);
+        c.q4_metal_set_buf(ctx, out_paged, 0, 9);
+        c.q4_metal_set_bytes(ctx, &p_paged, @sizeOf(c.Q4QsaAttnParams), 10);
+        c.q4_metal_dispatch_threadgroups(ctx, k_paged, H, T, 1, 128, 1, 1);
+
+        // Test split-K GQA8 decode attention on last row (T - 1)
+        const last_q_off: usize = (T - 1) * H * D * 2;
+        const last_pos_off: usize = (T - 1) * 4;
+        c.q4_metal_set_buf(ctx, q_b, last_q_off, 0);
+        c.q4_metal_set_buf(ctx, kp_b, 0, 1);
+        c.q4_metal_set_buf(ctx, vp_b, 0, 2);
+        c.q4_metal_set_buf(ctx, sl_b, last_pos_off, 3);
+        c.q4_metal_set_buf(ctx, pos_b, last_pos_off, 4);
+        c.q4_metal_set_buf(ctx, btbl_b, 0, 5);
+        c.q4_metal_set_buf(ctx, sel_b, 0, 6);
+        c.q4_metal_set_buf(ctx, sel_b, 0, 7);
+        c.q4_metal_set_buf(ctx, spl_o, 0, 8);
+        c.q4_metal_set_buf(ctx, spl_ml, 0, 9);
+        c.q4_metal_set_bytes(ctx, &p_split, @sizeOf(c.Q4QsaAttnParams), 10);
+        c.q4_metal_dispatch_threadgroups(ctx, k_splitk, KVH, 4, 1, 128, 1, 1);
+
+        c.q4_metal_set_buf(ctx, spl_o, 0, 0);
+        c.q4_metal_set_buf(ctx, spl_ml, 0, 1);
+        c.q4_metal_set_buf(ctx, g_b, last_q_off, 2);
+        c.q4_metal_set_buf(ctx, out_splitk, 0, 3);
+        c.q4_metal_set_bytes(ctx, &p_split, @sizeOf(c.Q4QsaAttnParams), 4);
+        c.q4_metal_dispatch_threadgroups(ctx, k_comb, H, 4, 1, 32, 1, 1);
+        _ = c.q4_metal_commit_wait(ctx);
+
+        const op: [*]const u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(out_paged).?));
+        const os: [*]const u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(out_splitk).?));
+        if (mc.mode == 0) {
+            for (0..T * H * D) |i| ref_paged[i] = bf16ToF32(op[i]);
+            for (0..H * D) |i| ref_splitk[i] = bf16ToF32(os[i]);
+        } else {
+            var max_ep: f32 = 0;
+            for (0..T * H * D) |i| {
+                const e = @abs(bf16ToF32(op[i]) - ref_paged[i]);
+                if (e > max_ep) max_ep = e;
+            }
+            var max_es: f32 = 0;
+            var max_cross: f32 = 0;
+            for (0..H * D) |i| {
+                const sv = bf16ToF32(os[i]);
+                const pv = bf16ToF32(op[(T - 1) * H * D + i]);
+                const e = @abs(sv - ref_splitk[i]);
+                const ce = @abs(sv - pv);
+                if (e > max_es) max_es = e;
+                if (ce > max_cross) max_cross = ce;
+            }
+            try std.testing.expect(max_ep < mc.max_tol);
+            try std.testing.expect(max_es < mc.max_tol);
+            try std.testing.expect(max_cross < 0.01);
+        }
+    }
+}

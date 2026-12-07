@@ -10,6 +10,9 @@ pub const weights = @import("weights.zig");
 pub const spec = @import("spec.zig");
 pub const dflash2 = @import("dflash2.zig");
 pub const mtp = @import("mtp.zig");
+pub const sampler = @import("sampler.zig");
+pub const prefix_cache = @import("prefix_cache.zig");
+pub const server = @import("server.zig");
 pub const engine = @import("engine.zig");
 
 const stdout_print = std.debug.print;
@@ -211,6 +214,7 @@ fn runGenerate(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     var spec_depth: ?u32 = null;
     var tap_shift: i8 = 0;
     var mtp_pos_offset: i32 = 0;
+    var kv_mode: specs.KvCacheMode = .bf16;
     var verify_parity: bool = false;
 
     var i: usize = 2;
@@ -251,6 +255,9 @@ fn runGenerate(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
         } else if (std.mem.eql(u8, args[i], "--mtp-pos-offset") and i + 1 < args.len) {
             i += 1;
             mtp_pos_offset = try std.fmt.parseInt(i32, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--kv-mode") and i + 1 < args.len) {
+            i += 1;
+            kv_mode = specs.KvCacheMode.fromString(args[i]) orelse return error.InvalidKvMode;
         } else if (std.mem.eql(u8, args[i], "--verify-parity")) {
             verify_parity = true;
         } else if (std.mem.eql(u8, args[i], "--raw")) {
@@ -282,6 +289,7 @@ fn runGenerate(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
         .max_seq_len = max_ctx,
         .total_kv_blocks = blocks_needed,
         .prefill_chunk = 512,
+        .kv_mode = kv_mode,
         .exec_mode = if (bit_locked) .bit_locked else .flash,
         .force_rebuild_cache = rebuild_cache,
     });
@@ -442,6 +450,7 @@ fn runBenchBatch(allocator: std.mem.Allocator, args: []const [:0]const u8) !void
     var batch: u16 = 16;
     var ctx_len: u32 = 512;
     var steps: u32 = 32;
+    var kv_mode: specs.KvCacheMode = .bf16;
     var rebuild_cache: bool = false;
 
     var i: usize = 2;
@@ -458,6 +467,9 @@ fn runBenchBatch(allocator: std.mem.Allocator, args: []const [:0]const u8) !void
         } else if (std.mem.eql(u8, args[i], "--steps") and i + 1 < args.len) {
             i += 1;
             steps = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--kv-mode") and i + 1 < args.len) {
+            i += 1;
+            kv_mode = specs.KvCacheMode.fromString(args[i]) orelse return error.InvalidKvMode;
         } else if (std.mem.eql(u8, args[i], "--rebuild-cache")) {
             rebuild_cache = true;
         }
@@ -475,6 +487,7 @@ fn runBenchBatch(allocator: std.mem.Allocator, args: []const [:0]const u8) !void
         .max_seq_len = max_seq,
         .total_kv_blocks = @as(u32, batch) * blks_per_seq,
         .prefill_chunk = 512,
+        .kv_mode = kv_mode,
         .force_rebuild_cache = rebuild_cache,
     });
     defer eng.deinit();
@@ -518,6 +531,7 @@ fn runBenchBatch(allocator: std.mem.Allocator, args: []const [:0]const u8) !void
 fn runProfile(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     var model_arg: ?[]const u8 = null;
     var ctx_len: u32 = 512;
+    var kv_mode: specs.KvCacheMode = .bf16;
     var rebuild_cache: bool = false;
 
     var i: usize = 2;
@@ -528,6 +542,9 @@ fn runProfile(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
         } else if (std.mem.eql(u8, args[i], "--ctx") and i + 1 < args.len) {
             i += 1;
             ctx_len = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--kv-mode") and i + 1 < args.len) {
+            i += 1;
+            kv_mode = specs.KvCacheMode.fromString(args[i]) orelse return error.InvalidKvMode;
         } else if (std.mem.eql(u8, args[i], "--rebuild-cache")) {
             rebuild_cache = true;
         }
@@ -545,6 +562,7 @@ fn runProfile(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
         .max_seq_len = max_seq,
         .total_kv_blocks = 16 * blks_per_seq,
         .prefill_chunk = 2048,
+        .kv_mode = kv_mode,
         .force_rebuild_cache = rebuild_cache,
     });
     defer eng.deinit();
@@ -558,7 +576,7 @@ fn runProfile(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
         .{ .label = "2048 pf ", .rows = 2048, .batched = false },
     };
 
-    stdout_print("qwen4max Metal 4.0 Hardware Stage Profile (ctx={d}, BF16 KV):\n", .{ctx_len});
+    stdout_print("qwen4max Metal 4.0 Hardware Stage Profile (ctx={d}, {s} KV):\n", .{ ctx_len, @tagName(kv_mode) });
     stdout_print("  Mode     |  1-CB ms |   tok/s |  PLEcpu |   HC   | GDNqmm | GDNrec | QSAqmm | QSAatn |  Route | MoEW13 |  MoEW2 | Shared | LMhead | Argmax\n", .{});
     stdout_print("  ---------+----------+---------+---------+--------+--------+--------+--------+--------+--------+--------+--------+--------+--------+-------\n", .{});
     for (cases) |tc| {
@@ -584,6 +602,119 @@ fn runProfile(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     }
 }
 
+fn runServe(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
+    var model_arg: ?[]const u8 = null;
+    var draft_arg: ?[]const u8 = null;
+    var host: []const u8 = "127.0.0.1";
+    var port: u16 = 8080;
+    var model_name: []const u8 = "Qwen4-35B-A3B";
+    var max_batch: u16 = 16;
+    var max_ctx: u32 = 8192;
+    var kv_mode: specs.KvCacheMode = .bf16;
+    var spec_mode: spec.SpecMode = .off;
+    var spec_depth: ?u32 = null;
+    var prefix_entries: usize = 8;
+    var bit_locked: bool = false;
+    var rebuild_cache: bool = false;
+
+    var i: usize = 2;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--model") and i + 1 < args.len) {
+            i += 1;
+            model_arg = args[i];
+        } else if (std.mem.eql(u8, args[i], "--draft-model") and i + 1 < args.len) {
+            i += 1;
+            draft_arg = args[i];
+        } else if (std.mem.eql(u8, args[i], "--model-name") and i + 1 < args.len) {
+            i += 1;
+            model_name = args[i];
+        } else if (std.mem.eql(u8, args[i], "--host") and i + 1 < args.len) {
+            i += 1;
+            host = args[i];
+        } else if (std.mem.eql(u8, args[i], "--port") and i + 1 < args.len) {
+            i += 1;
+            port = try std.fmt.parseInt(u16, args[i], 10);
+        } else if ((std.mem.eql(u8, args[i], "--max-batch") or std.mem.eql(u8, args[i], "--batch")) and i + 1 < args.len) {
+            i += 1;
+            max_batch = try std.fmt.parseInt(u16, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--ctx") and i + 1 < args.len) {
+            i += 1;
+            max_ctx = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--kv-mode") and i + 1 < args.len) {
+            i += 1;
+            kv_mode = specs.KvCacheMode.fromString(args[i]) orelse return error.InvalidKvMode;
+        } else if (std.mem.eql(u8, args[i], "--spec") and i + 1 < args.len) {
+            i += 1;
+            if (std.mem.eql(u8, args[i], "dflash2")) {
+                spec_mode = .dflash2;
+            } else if (std.mem.eql(u8, args[i], "mtp")) {
+                spec_mode = .mtp;
+            } else {
+                spec_mode = .off;
+            }
+        } else if (std.mem.eql(u8, args[i], "--spec-depth") and i + 1 < args.len) {
+            i += 1;
+            spec_depth = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--prefix-cache") and i + 1 < args.len) {
+            i += 1;
+            prefix_entries = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--bit-locked")) {
+            bit_locked = true;
+        } else if (std.mem.eql(u8, args[i], "--rebuild-cache")) {
+            rebuild_cache = true;
+        }
+    }
+
+    const model_dir = try resolveModelDir(model_arg);
+    var lib_buf: [4096]u8 = undefined;
+    const lib_path = try resolveMetallibPath(&lib_buf);
+
+    var tok = try tokenizer.Tokenizer.loadFromModelDir(allocator, model_dir);
+    defer tok.deinit();
+
+    const blk_sz: u32 = @intCast(scheduler.kv_block_tokens);
+    const blks_per_seq: u32 = (max_ctx + blk_sz - 1) / blk_sz;
+    var eng = try engine.Engine.init(allocator, lib_path, model_dir, .{
+        .max_slots = max_batch,
+        .max_seq_len = max_ctx,
+        .total_kv_blocks = @as(u32, max_batch) * blks_per_seq,
+        .prefill_chunk = 512,
+        .kv_mode = kv_mode,
+        .exec_mode = if (bit_locked) .bit_locked else .flash,
+        .force_rebuild_cache = rebuild_cache,
+    });
+    defer eng.deinit();
+
+    var draft_buf: [4096]u8 = undefined;
+    if (spec_mode == .dflash2) {
+        const draft_dir = try resolveDraftModelDir(&draft_buf, draft_arg, model_dir);
+        try eng.attachDFlash2(draft_dir);
+    } else if (spec_mode == .mtp) {
+        try eng.attachMtp(model_dir);
+    }
+
+    const gib = 1024.0 * 1024.0 * 1024.0;
+    stdout_print("Loaded Qwen4-35B-A3B: GPU trunk={d:.2} GiB, Host-PLE={d:.2} GiB, StatePool={d:.2} GiB ({s} KV)\n", .{
+        @as(f64, @floatFromInt(eng.weights.mapped_len)) / gib,
+        @as(f64, @floatFromInt(eng.weights.ple_host.total_host_bytes)) / gib,
+        @as(f64, @floatFromInt(eng.scheduler.estimateStateBytes(kv_mode, true))) / gib,
+        @tagName(kv_mode),
+    });
+
+    var srv = server.Server.init(allocator, .{
+        .host = host,
+        .port = port,
+        .model_name = model_name,
+        .max_batch = max_batch,
+        .spec_mode = spec_mode,
+        .spec_depth = spec_depth,
+        .prefix_cache_entries = prefix_entries,
+    }, &eng, &tok);
+    defer srv.deinit();
+
+    try srv.serve();
+}
+
 fn printUsage() void {
     stdout_print(
         \\qwen4max 0.1.0 — Zig + Metal 4.0 (NAX) Engine for Qwen4-35B-A3B
@@ -591,9 +722,10 @@ fn printUsage() void {
         \\Commands:
         \\  bench-hw                                  Measure Metal 4.0 NAX BW, BF16 TFLOP/s, INT8 TOP/s
         \\  inspect     --model <dir>                 Inspect checkpoint GPU trunk vs Host-PLE split
-        \\  generate    --model <dir> --prompt "..."  Run text generation (--spec off|dflash2|mtp, --draft-model <dir>, --verify-parity, --bit-locked)
-        \\  bench-batch --model <dir> --batch 16      Benchmark C=1..256 continuous batching throughput
-        \\  profile     --model <dir> --ctx 512       Hardware GPU stage profiler (C=1, C=4, C=16, 512 prefill)
+        \\  generate    --model <dir> --prompt "..."  Run text generation (--spec off|dflash2|mtp, --kv-mode bf16|q8|q4, --verify-parity, --bit-locked)
+        \\  serve       --model <dir> [--port 8080]   OpenAI HTTP/SSE continuous-batching server (--max-batch, --ctx, --kv-mode, --spec, --prefix-cache)
+        \\  bench-batch --model <dir> --batch 16      Benchmark C=1..256 continuous batching throughput (--kv-mode bf16|q8|q4)
+        \\  profile     --model <dir> --ctx 512       Hardware GPU stage profiler (C=1, C=4, C=8, C=16, 512/2048 prefill)
         \\
         \\Environment:
         \\  QWEN4MAX_MODEL_DIR                        Default checkpoint directory if --model is omitted
@@ -633,6 +765,10 @@ pub fn main(init: std.process.Init) !void {
         try runGenerate(allocator, args);
         return;
     }
+    if (std.mem.eql(u8, cmd, "serve")) {
+        try runServe(allocator, args);
+        return;
+    }
     if (std.mem.eql(u8, cmd, "bench-batch")) {
         try runBenchBatch(allocator, args);
         return;
@@ -655,6 +791,9 @@ test {
     _ = spec;
     _ = dflash2;
     _ = mtp;
+    _ = sampler;
+    _ = prefix_cache;
+    _ = server;
     _ = engine;
     _ = @import("kernel_tests.zig");
 }

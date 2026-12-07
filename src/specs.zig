@@ -172,17 +172,28 @@ pub const KvCacheMode = enum(u8) {
     q8 = 1,
     q4 = 2,
 
+    pub fn fromString(s: []const u8) ?KvCacheMode {
+        if (std.mem.eql(u8, s, "bf16")) return .bf16;
+        if (std.mem.eql(u8, s, "q8")) return .q8;
+        if (std.mem.eql(u8, s, "q4")) return .q4;
+        return null;
+    }
+
+    /// Bytes per single `(token, kv_head)` slot (`D = 256` dims) in `k_pool` or `v_pool`.
+    /// - `bf16`: `256 * 2 = 512 B`
+    /// - `q8`:   `256` int8 + `8` half scales (`gs=32`) = `272 B` (16B aligned)
+    /// - `q4`:   `128` packed u4 + `8` half2 `(scale, bias)` (`gs=32`) = `160 B` (32B aligned)
+    pub fn slotHeadBytes(self: KvCacheMode) usize {
+        return switch (self) {
+            .bf16 => Arch.qsa_head_dim * 2, // 512 B
+            .q8 => Arch.qsa_head_dim + (Arch.qsa_head_dim / 32) * 2, // 272 B
+            .q4 => (Arch.qsa_head_dim / 2) + (Arch.qsa_head_dim / 32) * 4, // 160 B
+        };
+    }
+
     /// QSA KV bytes per token across all 10 QSA layers (K + V, `2` KV heads × `256` dim).
     pub fn bytesPerTokenAllLayers(self: KvCacheMode) usize {
-        const kv_elems_per_layer = 2 * Arch.qsa_kv_dim; // 1024 elems (K + V)
-        const bytes_per_layer: usize = switch (self) {
-            .bf16 => kv_elems_per_layer * 2, // 2048 B
-            // Q8 per-head scale (2 KV heads * 2 (K+V) * 2B bf16 = 8B) + 1024 B data -> 1056 B aligned
-            .q8 => kv_elems_per_layer + 32,
-            // Q4 gs=32: 512 B packed + (1024/32)*4B scales+biases = 640 B -> ~576 B (512 + 64 bf16 scales)
-            .q4 => (kv_elems_per_layer / 2) + (kv_elems_per_layer / 32) * 2,
-        };
-        return Arch.num_qsa_layers * bytes_per_layer;
+        return Arch.num_qsa_layers * 2 * Arch.qsa_num_kv_heads * self.slotHeadBytes();
     }
 };
 

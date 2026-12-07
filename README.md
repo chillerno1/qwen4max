@@ -68,18 +68,18 @@ In Qwen4-35B-A3B's `3+1` hybrid schedule, **30 layers** use fixed-size FP32 Gate
 
 ## Numerical & Speculative Verification
 
-Every release clears **`28/28` unit + GPU kernel parity tests** (`zig build test -Doptimize=ReleaseFast`, `546 ms`) plus five end-to-end gates:
+Every release clears **`29/29` unit + GPU kernel parity tests** (`zig build test -Doptimize=ReleaseFast`, `481 ms`) plus five end-to-end gates:
 
 1. **Bit-Exact `200/200` Speculative Equivalence (`--bit-locked --verify-parity`):**
-   - **`200/200 EXACT MATCH`** across `plain == MTP == DFlash2` (`298.4 tok/s` bit-locked DFlash2, `208.6 tok/s` bit-locked MTP), with deterministic row-invariant QMM/MoE/HC/Split-K reductions and ping-pong 3-dispatch deferred rollback across all 30 GDN + PLE recurrent states.
+   - **`200/200 EXACT MATCH`** across `plain == MTP == DFlash2` (`298.4 tok/s` bit-locked DFlash2, `208.6 tok/s` bit-locked MTP), with deterministic row-invariant QMM/MoE/HC/Split-K reductions, ping-pong 3-dispatch deferred rollback across all 30 GDN + PLE recurrent states, and exact zero-bias stochastic speculative rejection sampling (`Sampler.verifyDraftToken`) when `temperature > 0`.
 2. **Long-Context Sparse-QSA Needle Retrieval (`6,265` Tokens, Past `2,048` Indexer Budget):**
    - Exact retrieval of `AURORA-7919-QUARTZ` and **`12/12 EXACT MATCH`** bit-locked parity across **Plain, MTP, DFlash2**, and **`BF16` / `Q8` / `Q4` KV modes** (validating the 4:1 compressed QSA indexer top-512 block selector, DFlash2 2,048-token sliding ring wrap, and MTP sparse KV overwrite).
 3. **Real-Shard Host-PLE & Official Tiktoken Parity:**
    - Bit-for-bit match against MLX `Q4 gs=32` dequantization on the `11.92 GiB` PLE shards (`src/ple.zig`) and official `encoding_qwen4.py` anti-injection chat + tool protocol (`src/tokenizer.zig`).
-4. **Live OpenAI HTTP/SSE Server Integration:**
-   - Verified `/health`, `/v1/models`, streaming & non-streaming `/v1/chat/completions`, `/v1/completions`, UTF-8 safe `reasoning_content` / `content` SSE splitting, **official Qwen4 OpenAI `tools` / `tool_calls` (streaming + non-streaming + 2-turn tool responses)**, concurrent `C=4` continuous batching, and exact prefix cache hits (`557.4 ms → 2.26 ms` TTFT).
+4. **Live OpenAI HTTP/SSE Server Integration & Stress Test:**
+   - Verified `/health`, `/v1/models`, streaming & non-streaming `/v1/chat/completions`, `/v1/completions`, UTF-8 safe `reasoning_content` / `content` SSE splitting with `reasoning_tokens` usage accounting, **schema-aware Qwen4 OpenAI `tools` / `tool_calls`** (preserving declared string parameters such as JSON file writes), staggered `C=6` early-finish continuous batching, `C=1 ↔ C≥2` DFlash2 transitions, prefix-chain in-place superseding cache (`557.4 ms → 2.26 ms` TTFT), and a **53-minute, 344-turn, 305K-output-token multi-agent stress test (`0` protocol/splicing/stutter errors)**.
 5. **High-Scale Capacity:**
-   - Verified `131,072` (`131K`) context generation and `C = 64` continuous batching (`884.9 tok/s` aggregate) in `Q4` KV mode.
+   - Verified `131,072` (`131K`) generation, `262,144` (`256K`) live multi-slot serving (`8 × 256K` `Q8` KV), and `C = 64` continuous batching (`884.9 tok/s` aggregate) in `Q4` KV mode.
 
 ---
 
@@ -105,15 +105,15 @@ Requires macOS 27+ (Metal 4.0 / Apple M5 NAX), Xcode Metal Toolchain (`xcrun met
 # Build stripped ReleaseFast binary + Metal 4.0 metallib
 zig build -Doptimize=ReleaseFast
 
-# Run all 28 unit + GPU kernel parity tests
+# Run all 29 unit + GPU kernel parity tests
 QWEN4MAX_MODEL_DIR=/path/to/Qwen4-35B-A3B-oQ4e-mtp \
   zig build test -Doptimize=ReleaseFast --summary all
 
-# Start OpenAI-compatible HTTP/SSE server (131K ctx, Q8 KV, DFlash2 greedy+stochastic spec, Prefix Cache, Tool Calling)
+# Start OpenAI-compatible HTTP/SSE server (256K ctx, Q8 KV, DFlash2 greedy+stochastic spec, Prefix Cache, Tool Calling)
 ./zig-out/bin/qwen4max serve \
   --model /path/to/Qwen4-35B-A3B-oQ4e-mtp \
   --host 0.0.0.0 --port 8081 \
-  --max-batch 8 --ctx 131072 --kv-mode q8 \
+  --max-batch 8 --ctx 262144 --kv-mode q8 \
   --spec dflash2 --prefix-cache 16 \
   --temperature 0.6 --top-p 0.95 --top-k 20
 

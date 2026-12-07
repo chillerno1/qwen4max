@@ -56,9 +56,11 @@ const KernelIds = struct {
     hc_combine: c_int,
     hc_up_combine_decode: c_int,
     hc_inject: c_int,
+    hc_inject_rms: c_int,
     ple_gate: c_int,
     ple_conv_add: c_int,
     gdn_conv: c_int,
+    gdn_conv_state_save: c_int,
     gdn_step: c_int,
     gdn_step_split4: c_int,
     gdn_step_fused_ng: c_int,
@@ -107,9 +109,11 @@ const KernelIds = struct {
             .hc_combine = try req(ctx, "q4_hc_combine"),
             .hc_up_combine_decode = try req(ctx, "q4_hc_up_combine_decode"),
             .hc_inject = try req(ctx, "q4_hc_inject"),
+            .hc_inject_rms = try req(ctx, "q4_hc_inject_rms"),
             .ple_gate = try req(ctx, "q4_ple_gate"),
             .ple_conv_add = try req(ctx, "q4_ple_dilated_conv_add"),
             .gdn_conv = try req(ctx, "q4_gdn_conv_silu"),
+            .gdn_conv_state_save = try req(ctx, "q4_gdn_conv_state_save"),
             .gdn_step = try req(ctx, "q4_gdn_step"),
             .gdn_step_split4 = try req(ctx, "q4_gdn_step_split4"),
             .gdn_step_fused_ng = try req(ctx, "q4_gdn_step_fused_ng"),
@@ -269,6 +273,7 @@ pub const Engine = struct {
         const max_blocks_per_seq: u32 = (cfg.max_seq_len + blk_sz - 1) / blk_sz;
         const ms: usize = cfg.max_slots;
         const mr: usize = max_rows;
+        const mr_pad: usize = ((mr + 31) / 32) * 32;
 
         const gdn_ssm_bytes = Arch.num_gdn_layers * ms * Arch.gdn_num_v_heads * Arch.gdn_v_head_dim * Arch.gdn_k_head_dim * 4;
         const gdn_conv_bytes = Arch.num_gdn_layers * ms * Arch.gdn_conv_state_len * Arch.gdn_conv_dim * 2;
@@ -321,12 +326,12 @@ pub const Engine = struct {
             .gdn_b_buf = try allocShared(ctx, mr * Arch.gdn_num_v_heads * 2),
             .gdn_y_buf = try allocShared(ctx, mr * Arch.gdn_value_dim * 2),
             .gdn_ynorm_buf = try allocShared(ctx, mr * Arch.gdn_value_dim * 2),
-            .gdn_wy_q_buf = try allocShared(ctx, mr * Arch.gdn_num_k_heads * Arch.gdn_k_head_dim * 2),
-            .gdn_wy_k_buf = try allocShared(ctx, mr * Arch.gdn_num_k_heads * Arch.gdn_k_head_dim * 2),
-            .gdn_wy_w_buf = try allocShared(ctx, mr * Arch.gdn_num_v_heads * Arch.gdn_k_head_dim * 2),
-            .gdn_wy_u_buf = try allocShared(ctx, mr * Arch.gdn_num_v_heads * Arch.gdn_v_head_dim * 2),
-            .gdn_wy_p_buf = try allocShared(ctx, ((mr + 31) / 32) * Arch.gdn_num_v_heads * 32 * 32 * 4),
-            .gdn_wy_g_buf = try allocShared(ctx, mr * Arch.gdn_num_v_heads * 4),
+            .gdn_wy_q_buf = try allocShared(ctx, mr_pad * Arch.gdn_num_k_heads * Arch.gdn_k_head_dim * 2),
+            .gdn_wy_k_buf = try allocShared(ctx, mr_pad * Arch.gdn_num_k_heads * Arch.gdn_k_head_dim * 2),
+            .gdn_wy_w_buf = try allocShared(ctx, mr_pad * Arch.gdn_num_v_heads * Arch.gdn_k_head_dim * 2),
+            .gdn_wy_u_buf = try allocShared(ctx, mr_pad * Arch.gdn_num_v_heads * Arch.gdn_v_head_dim * 2),
+            .gdn_wy_p_buf = try allocShared(ctx, mr_pad * Arch.gdn_num_v_heads * 32 * 2),
+            .gdn_wy_g_buf = try allocShared(ctx, mr_pad * Arch.gdn_num_v_heads * 8),
 
             .qsa_qproj_buf = try allocShared(ctx, mr * Arch.qsa_q_dim * 2 * 2),
             .qsa_kproj_buf = try allocShared(ctx, mr * Arch.qsa_kv_dim * 2),
@@ -526,17 +531,10 @@ pub const Engine = struct {
         self.encodeQmmEx(x_buf, x_off, lin, y_buf, y_off, M, false);
     }
 
-    fn encodeHyperConnRead(self: *const Engine, hc: weights_mod.HyperConnRef, M: u32, use_combine: bool) void {
+    fn encodeHyperConnReadBody(self: *const Engine, hc: weights_mod.HyperConnRef, M: u32, use_combine: bool) void {
         const wb = self.weights.gpu_buf;
-        const p_rms = metal.Q4RmsNormParams{ .rows = M, .dim = Arch.hc_dim, .group_size = Arch.hidden_size, .eps = Arch.rms_norm_eps };
-        metal.q4_metal_set_buf(self.ctx, self.hyper_buf, 0, 0);
-        metal.q4_metal_set_buf(self.ctx, wb, @intCast(hc.hc_norm.off), 1);
-        metal.q4_metal_set_buf(self.ctx, self.normed_buf, 0, 2);
-        metal.q4_metal_set_bytes(self.ctx, &p_rms, @sizeOf(metal.Q4RmsNormParams), 3);
-        metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.group_rms, Arch.hc_count, M, 1, 256, 1, 1);
-
         if (M <= 16) {
-            // Fused HC Down (`TG=32`, 260 TGs = zero 65-TG wave cliff!) + silu(x/4) + inject (`81` fewer dispatches)
+            // Fused HC Down (`TG=32`, Y-tiled 4 rows/TG -> 260..1040 TGs, zero register spill!)
             const p_down = metal.Q4QmmParams{
                 .M = M,
                 .N = hc.down.out_dim,
@@ -552,25 +550,36 @@ pub const Engine = struct {
             metal.q4_metal_set_buf(self.ctx, self.hc_wlow_buf, 0, 4);
             metal.q4_metal_set_buf(self.ctx, self.hc_inject_buf, 0, 5);
             metal.q4_metal_set_bytes(self.ctx, &p_down, @sizeOf(metal.Q4QmmParams), 6);
-            metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.hc_down_decode, hc.down.out_dim, 1, 1, 32, 1, 1);
+            metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.hc_down_decode, hc.down.out_dim, (M + 3) / 4, 1, 32, 1, 1);
 
-            // Fused HC Up + sigmoid + 4-stream combine (zero-spill M<=16, zero `hc_up_buf` DRAM traffic!)
-            const p_up = metal.Q4QmmParams{
-                .M = M,
-                .N = hc.up.out_dim,
-                .K = hc.up.in_dim,
-                .mode = hc.up.mode,
-                .group_size = hc.up.group_size,
-                .flags = if (self.cfg.exec_mode == .bit_locked) 1 else 0,
-            };
-            metal.q4_metal_set_buf(self.ctx, self.hc_wlow_buf, 0, 0);
-            metal.q4_metal_set_buf(self.ctx, self.normed_buf, 0, 1);
-            metal.q4_metal_set_buf(self.ctx, wb, @intCast(hc.up.w_off), 2);
-            metal.q4_metal_set_buf(self.ctx, wb, @intCast(hc.up.sc_off), 3);
-            metal.q4_metal_set_buf(self.ctx, wb, @intCast(hc.up.bi_off), 4);
-            metal.q4_metal_set_buf(self.ctx, self.sub_in_buf, 0, 5);
-            metal.q4_metal_set_bytes(self.ctx, &p_up, @sizeOf(metal.Q4QmmParams), 6);
-            metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.hc_up_combine_decode, Arch.hidden_size / 4, 1, 1, 128, 1, 1);
+            if (M <= 8) {
+                // Fused HC Up + sigmoid + 4-stream combine (zero-spill M<=8, zero `hc_up_buf` DRAM traffic!)
+                const p_up = metal.Q4QmmParams{
+                    .M = M,
+                    .N = hc.up.out_dim,
+                    .K = hc.up.in_dim,
+                    .mode = hc.up.mode,
+                    .group_size = hc.up.group_size,
+                    .flags = if (self.cfg.exec_mode == .bit_locked) 1 else 0,
+                };
+                metal.q4_metal_set_buf(self.ctx, self.hc_wlow_buf, 0, 0);
+                metal.q4_metal_set_buf(self.ctx, self.normed_buf, 0, 1);
+                metal.q4_metal_set_buf(self.ctx, wb, @intCast(hc.up.w_off), 2);
+                metal.q4_metal_set_buf(self.ctx, wb, @intCast(hc.up.sc_off), 3);
+                metal.q4_metal_set_buf(self.ctx, wb, @intCast(hc.up.bi_off), 4);
+                metal.q4_metal_set_buf(self.ctx, self.sub_in_buf, 0, 5);
+                metal.q4_metal_set_bytes(self.ctx, &p_up, @sizeOf(metal.Q4QmmParams), 6);
+                metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.hc_up_combine_decode, Arch.hidden_size / 4, 1, 1, 128, 1, 1);
+            } else {
+                // M = 9..16: Metal 4.0 NAX `q4_qmm_nax_m16` (256 TGs, 1 NAX op/SG!) + vectorized `q4_hc_combine`!
+                self.encodeQmm(self.hc_wlow_buf, 0, hc.up, self.hc_up_buf, 0, M);
+                const p_comb = metal.Q4HcCombineParams{ .rows = M, .hidden_size = Arch.hidden_size, .hc_count = Arch.hc_count };
+                metal.q4_metal_set_buf(self.ctx, self.normed_buf, 0, 0);
+                metal.q4_metal_set_buf(self.ctx, self.hc_up_buf, 0, 1);
+                metal.q4_metal_set_buf(self.ctx, self.sub_in_buf, 0, 2);
+                metal.q4_metal_set_bytes(self.ctx, &p_comb, @sizeOf(metal.Q4HcCombineParams), 3);
+                metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.hc_combine, M, 1, 1, 256, 1, 1);
+            }
             return;
         }
 
@@ -598,6 +607,17 @@ pub const Engine = struct {
         metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.hc_combine, M, 1, 1, 256, 1, 1);
     }
 
+    fn encodeHyperConnRead(self: *const Engine, hc: weights_mod.HyperConnRef, M: u32, use_combine: bool) void {
+        const wb = self.weights.gpu_buf;
+        const p_rms = metal.Q4RmsNormParams{ .rows = M, .dim = Arch.hc_dim, .group_size = Arch.hidden_size, .eps = Arch.rms_norm_eps };
+        metal.q4_metal_set_buf(self.ctx, self.hyper_buf, 0, 0);
+        metal.q4_metal_set_buf(self.ctx, wb, @intCast(hc.hc_norm.off), 1);
+        metal.q4_metal_set_buf(self.ctx, self.normed_buf, 0, 2);
+        metal.q4_metal_set_bytes(self.ctx, &p_rms, @sizeOf(metal.Q4RmsNormParams), 3);
+        metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.group_rms, Arch.hc_count, M, 1, 256, 1, 1);
+        self.encodeHyperConnReadBody(hc, M, use_combine);
+    }
+
     fn encodeHyperConnInject(self: *const Engine, M: u32) void {
         const p_inj = metal.Q4HcInjectParams{ .rows = M, .hidden_size = Arch.hidden_size, .hc_count = Arch.hc_count };
         metal.q4_metal_set_buf(self.ctx, self.hyper_buf, 0, 0);
@@ -605,6 +625,18 @@ pub const Engine = struct {
         metal.q4_metal_set_buf(self.ctx, self.hc_inject_buf, 0, 2);
         metal.q4_metal_set_bytes(self.ctx, &p_inj, @sizeOf(metal.Q4HcInjectParams), 3);
         metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.hc_inject, M, 1, 1, 256, 1, 1);
+    }
+
+    fn encodeHyperConnInjectRms(self: *const Engine, next_hc: weights_mod.HyperConnRef, M: u32) void {
+        const wb = self.weights.gpu_buf;
+        const p_rms = metal.Q4RmsNormParams{ .rows = M, .dim = Arch.hc_dim, .group_size = Arch.hidden_size, .eps = Arch.rms_norm_eps };
+        metal.q4_metal_set_buf(self.ctx, self.hyper_buf, 0, 0);
+        metal.q4_metal_set_buf(self.ctx, self.sub_out_buf, 0, 1);
+        metal.q4_metal_set_buf(self.ctx, self.hc_inject_buf, 0, 2);
+        metal.q4_metal_set_buf(self.ctx, wb, @intCast(next_hc.hc_norm.off), 3);
+        metal.q4_metal_set_buf(self.ctx, self.normed_buf, 0, 4);
+        metal.q4_metal_set_bytes(self.ctx, &p_rms, @sizeOf(metal.Q4RmsNormParams), 5);
+        metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.hc_inject_rms, Arch.hc_count, M, 1, 256, 1, 1);
     }
 
     fn encodePleLayer(self: *const Engine, M: u32, single_slot: u32, is_batched: bool) void {
@@ -697,7 +729,14 @@ pub const Engine = struct {
         metal.q4_metal_set_buf(self.ctx, self.gdn_conv_buf, 0, 3);
         metal.q4_metal_set_buf(self.ctx, self.slot_ids_buf, 0, 4);
         metal.q4_metal_set_bytes(self.ctx, &p_conv, @sizeOf(metal.Q4GdnConvParams), 5);
-        metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.gdn_conv, Arch.gdn_conv_dim / 64, if (is_batched) M else 1, 1, 64, 1, 1);
+        const conv_gy: u32 = if (is_batched) M else (if (M > 16) (M + 15) / 16 else 1);
+        metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.gdn_conv, Arch.gdn_conv_dim / 64, conv_gy, 1, 64, 1, 1);
+        if (!is_batched and M > 16) {
+            metal.q4_metal_set_buf(self.ctx, self.gdn_qkv_buf, 0, 0);
+            metal.q4_metal_set_buf(self.ctx, self.gdn_conv_state, conv_layer_off, 1);
+            metal.q4_metal_set_bytes(self.ctx, &p_conv, @sizeOf(metal.Q4GdnConvParams), 2);
+            metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.gdn_conv_state_save, Arch.gdn_conv_dim / 256, 1, 1, 256, 1, 1);
+        }
 
         const p_step = metal.Q4GdnStepParams{
             .n_tokens = M,
@@ -1035,7 +1074,7 @@ pub const Engine = struct {
             metal.q4_metal_set_buf(self.ctx, wb, @intCast(moe.w2.bi_off), 5);
             metal.q4_metal_set_buf(self.ctx, self.moe_partial_out_buf, 0, 6);
             metal.q4_metal_set_bytes(self.ctx, &p_moe, @sizeOf(metal.Q4MoeParams), 7);
-            metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.moe_w2_slot_shared, Arch.hidden_size / 4, max_entries, 1, 128, 1, 1);
+            metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.moe_w2_slot_shared, Arch.hidden_size / 16, max_entries, 1, 128, 1, 1);
 
             metal.q4_metal_set_buf(self.ctx, self.moe_partial_out_buf, 0, 0);
             metal.q4_metal_set_buf(self.ctx, self.sub_out_buf, 0, 1);
@@ -1191,28 +1230,48 @@ pub const Engine = struct {
         metal.q4_metal_set_bytes(self.ctx, &p_emb, @sizeOf(metal.Q4EmbedParams), 5);
         metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.embed_tile, M, 1, 1, 256, 1, 1);
 
-        // 1..40 Decoder Layers
+        // 1..40 Decoder Layers (with fused `hc_inject_rms` across 79 HC boundaries!)
+        var normed_ready = false;
         for (self.schedule, 0..) |desc, l| {
             const lw = m.layers[l];
             if (desc.has_ple) {
                 self.encodePleLayer(M, single_slot, is_batched);
+                normed_ready = false;
             }
-            self.encodeHyperConnRead(lw.attn_hc, M, true);
+            if (normed_ready) {
+                self.encodeHyperConnReadBody(lw.attn_hc, M, true);
+            } else {
+                self.encodeHyperConnRead(lw.attn_hc, M, true);
+            }
             if (desc.kind == .gdn) {
                 self.encodeGdnLayer(lw.gdn, desc.gdn_idx, M, single_slot, is_batched);
             } else {
                 self.encodeQsaLayer(lw.qsa, desc.qsa_idx, M, is_batched, max_pos);
             }
-            self.encodeHyperConnInject(M);
+            self.encodeHyperConnInjectRms(lw.mlp_hc, M);
 
-            self.encodeHyperConnRead(lw.mlp_hc, M, true);
+            self.encodeHyperConnReadBody(lw.mlp_hc, M, true);
             self.encodeMoeLayer(lw.moe, M);
-            self.encodeHyperConnInject(M);
+
+            if (l + 1 < Arch.num_layers and !self.schedule[l + 1].has_ple) {
+                self.encodeHyperConnInjectRms(m.layers[l + 1].attn_hc, M);
+                normed_ready = true;
+            } else if (l + 1 == Arch.num_layers and compute_logits_rows > 0) {
+                self.encodeHyperConnInjectRms(m.final_hc, M);
+                normed_ready = true;
+            } else {
+                self.encodeHyperConnInject(M);
+                normed_ready = false;
+            }
         }
 
         // Final Hyper-Connection mixer + LM Head + Argmax
         if (compute_logits_rows > 0) {
-            self.encodeHyperConnRead(m.final_hc, M, false);
+            if (normed_ready) {
+                self.encodeHyperConnReadBody(m.final_hc, M, false);
+            } else {
+                self.encodeHyperConnRead(m.final_hc, M, false);
+            }
             const x_row_start: usize = if (compute_logits_rows == 1 and M > 1) @as(usize, M - 1) else 0;
             const x_off = x_row_start * Arch.hidden_size * 2;
             self.encodeQmm(self.sub_in_buf, x_off, m.lm_head, self.logits_buf, 0, compute_logits_rows);
@@ -1421,17 +1480,23 @@ pub const Engine = struct {
             out.embed_ms += metal.q4_metal_commit_wait(self.ctx);
         }
 
+        var prof_normed_ready = false;
         for (self.schedule, 0..) |desc, l| {
             const lw = m.layers[l];
             if (desc.has_ple) {
                 metal.q4_metal_begin(self.ctx, 0);
                 self.encodePleLayer(rows, 0, is_batched);
                 out.ple_gpu_ms += metal.q4_metal_commit_wait(self.ctx);
+                prof_normed_ready = false;
             }
 
             // Attn HC read
             metal.q4_metal_begin(self.ctx, 0);
-            self.encodeHyperConnRead(lw.attn_hc, rows, true);
+            if (prof_normed_ready) {
+                self.encodeHyperConnReadBody(lw.attn_hc, rows, true);
+            } else {
+                self.encodeHyperConnRead(lw.attn_hc, rows, true);
+            }
             out.hc_ms += metal.q4_metal_commit_wait(self.ctx);
 
             if (desc.kind == .gdn) {
@@ -1462,7 +1527,14 @@ pub const Engine = struct {
                 metal.q4_metal_set_buf(self.ctx, self.gdn_conv_buf, 0, 3);
                 metal.q4_metal_set_buf(self.ctx, self.slot_ids_buf, 0, 4);
                 metal.q4_metal_set_bytes(self.ctx, &p_conv, @sizeOf(metal.Q4GdnConvParams), 5);
-                metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.gdn_conv, Arch.gdn_conv_dim / 64, if (is_batched) rows else 1, 1, 64, 1, 1);
+                const conv_gy: u32 = if (is_batched) rows else (if (rows > 16) (rows + 15) / 16 else 1);
+                metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.gdn_conv, Arch.gdn_conv_dim / 64, conv_gy, 1, 64, 1, 1);
+                if (!is_batched and rows > 16) {
+                    metal.q4_metal_set_buf(self.ctx, self.gdn_qkv_buf, 0, 0);
+                    metal.q4_metal_set_buf(self.ctx, self.gdn_conv_state, conv_layer_off, 1);
+                    metal.q4_metal_set_bytes(self.ctx, &p_conv, @sizeOf(metal.Q4GdnConvParams), 2);
+                    metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.gdn_conv_state_save, Arch.gdn_conv_dim / 256, 1, 1, 256, 1, 1);
+                }
 
                 const p_step = metal.Q4GdnStepParams{
                     .n_tokens = rows,
@@ -1702,10 +1774,10 @@ pub const Engine = struct {
                 out.qsa_qmm_ms += metal.q4_metal_commit_wait(self.ctx);
             }
 
-            // Attn HC inject + MLP HC read
+            // Fused Attn HC inject + MLP HC read
             metal.q4_metal_begin(self.ctx, 0);
-            self.encodeHyperConnInject(rows);
-            self.encodeHyperConnRead(lw.mlp_hc, rows, true);
+            self.encodeHyperConnInjectRms(lw.mlp_hc, rows);
+            self.encodeHyperConnReadBody(lw.mlp_hc, rows, true);
             out.hc_ms += metal.q4_metal_commit_wait(self.ctx);
 
             // MoE stages
@@ -1774,7 +1846,7 @@ pub const Engine = struct {
                 metal.q4_metal_set_buf(self.ctx, wb, @intCast(moe.w2.bi_off), 5);
                 metal.q4_metal_set_buf(self.ctx, self.moe_partial_out_buf, 0, 6);
                 metal.q4_metal_set_bytes(self.ctx, &p_moe, @sizeOf(metal.Q4MoeParams), 7);
-                metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.moe_w2_slot_shared, Arch.hidden_size / 4, max_entries, 1, 128, 1, 1);
+                metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.moe_w2_slot_shared, Arch.hidden_size / 16, max_entries, 1, 128, 1, 1);
 
                 metal.q4_metal_set_buf(self.ctx, self.moe_partial_out_buf, 0, 0);
                 metal.q4_metal_set_buf(self.ctx, self.sub_out_buf, 0, 1);
@@ -1905,13 +1977,26 @@ pub const Engine = struct {
             out.moe_shared_ms += metal.q4_metal_commit_wait(self.ctx);
 
             metal.q4_metal_begin(self.ctx, 0);
-            self.encodeHyperConnInject(rows);
+            if (l + 1 < Arch.num_layers and !self.schedule[l + 1].has_ple) {
+                self.encodeHyperConnInjectRms(m.layers[l + 1].attn_hc, rows);
+                prof_normed_ready = true;
+            } else if (l + 1 == Arch.num_layers) {
+                self.encodeHyperConnInjectRms(m.final_hc, rows);
+                prof_normed_ready = true;
+            } else {
+                self.encodeHyperConnInject(rows);
+                prof_normed_ready = false;
+            }
             out.hc_ms += metal.q4_metal_commit_wait(self.ctx);
         }
 
         // Final HC + LM Head + Argmax
         metal.q4_metal_begin(self.ctx, 0);
-        self.encodeHyperConnRead(m.final_hc, rows, false);
+        if (prof_normed_ready) {
+            self.encodeHyperConnReadBody(m.final_hc, rows, false);
+        } else {
+            self.encodeHyperConnRead(m.final_hc, rows, false);
+        }
         out.hc_ms += metal.q4_metal_commit_wait(self.ctx);
 
         const x_row_start: usize = if (logits_rows == 1 and rows > 1) @as(usize, rows - 1) else 0;

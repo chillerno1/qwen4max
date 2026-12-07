@@ -5,6 +5,7 @@ pub const specs = @import("specs.zig");
 pub const safetensors = @import("safetensors.zig");
 pub const ple = @import("ple.zig");
 pub const scheduler = @import("scheduler.zig");
+pub const tokenizer = @import("tokenizer.zig");
 
 const stdout_print = std.debug.print;
 
@@ -233,4 +234,5 @@ test {
     _ = safetensors;
     _ = ple;
     _ = scheduler;
+    _ = tokenizer;
 }

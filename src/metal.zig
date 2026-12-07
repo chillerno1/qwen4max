@@ -220,6 +220,75 @@ pub const Q4DecodeExpertMap = extern struct {
     entries: [128]Q4DecodeExpertEntry,
 };
 
+pub const Q4TapCopyParams = extern struct {
+    rows: u32,
+    hidden_size: u32,
+    num_taps: u32,
+    tap_idx: u32,
+};
+
+pub const Q4GdnReplayParams = extern struct {
+    n_layers: u32,
+    n_k: u32,
+    n_v: u32,
+    dk: u32,
+    dv: u32,
+    slot_id: u32,
+    max_slots: u32,
+    commit_len: u32,
+    max_verify: u32,
+    conv_dim: u32,
+    q_inv_scale: f32,
+    _pad0: u32 = 0,
+};
+
+pub const Q4PleRollbackParams = extern struct {
+    channels: u32,
+    state_len: u32,
+    slot_id: u32,
+    commit_len: u32,
+};
+
+pub const Q4DflashConvParams = extern struct {
+    rows: u32,
+    hidden_size: u32,
+    block_size: u32,
+    num_groups: u32,
+    group_size: u32,
+    eps: f32,
+    has_residual: u32,
+    _pad0: u32 = 0,
+};
+
+pub const Q4DflashAttnParams = extern struct {
+    n_tokens: u32,
+    block_size: u32,
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    window_size: u32,
+    ctx_len: u32,
+    slot_id: u32,
+    num_splits: u32,
+    rope_theta: f32,
+    eps: f32,
+    scale: f32,
+};
+
+pub const Q4Topk16Params = extern struct {
+    rows: u32,
+    vocab_size: u32,
+    top_k: u32,
+    num_chunks: u32,
+};
+
+pub const Q4DflashWalkParams = extern struct {
+    n_slots: u32,
+    top_k: u32,
+    rank: u32,
+    anchor_token: u32,
+};
+
 pub extern "c" fn q4_metal_init(metallib_path: [*:0]const u8) ?*Q4MetalCtx;
 pub extern "c" fn q4_metal_free(ctx: *Q4MetalCtx) void;
 pub extern "c" fn q4_metal_device_name(ctx: *Q4MetalCtx) [*:0]const u8;

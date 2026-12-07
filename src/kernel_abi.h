@@ -226,4 +226,73 @@ typedef struct Q4DecodeExpertMap {
     Q4DecodeExpertEntry entries[128];
 } Q4DecodeExpertMap;
 
+typedef struct Q4TapCopyParams {
+    uint32_t rows;        // M
+    uint32_t hidden_size; // 2048
+    uint32_t num_taps;    // 5
+    uint32_t tap_idx;     // 0..4
+} Q4TapCopyParams;
+
+typedef struct Q4GdnReplayParams {
+    uint32_t n_layers;    // 30
+    uint32_t n_k;         // 16
+    uint32_t n_v;         // 32
+    uint32_t dk;          // 128
+    uint32_t dv;          // 128
+    uint32_t slot_id;
+    uint32_t max_slots;
+    uint32_t commit_len;  // 1..7 (replay tokens 0..commit_len-1)
+    uint32_t max_verify;  // 8 (per-layer trace row stride)
+    uint32_t conv_dim;    // 8192
+    float q_inv_scale;    // 1 / sqrt(128)
+    uint32_t _pad0;
+} Q4GdnReplayParams;
+
+typedef struct Q4PleRollbackParams {
+    uint32_t channels;    // 8192
+    uint32_t state_len;   // 9
+    uint32_t slot_id;
+    uint32_t commit_len;  // 1..8
+} Q4PleRollbackParams;
+
+typedef struct Q4DflashConvParams {
+    uint32_t rows;        // M (bs * block_size)
+    uint32_t hidden_size; // 2048
+    uint32_t block_size;  // 8
+    uint32_t num_groups;  // 128
+    uint32_t group_size;  // 16
+    float eps;            // 1e-6
+    uint32_t has_residual;// 0 or 1
+    uint32_t _pad0;
+} Q4DflashConvParams;
+
+typedef struct Q4DflashAttnParams {
+    uint32_t n_tokens;    // M (block_size = 8)
+    uint32_t block_size;  // 8
+    uint32_t n_heads;     // 16
+    uint32_t n_kv_heads;  // 2
+    uint32_t head_dim;    // 128
+    uint32_t window_size; // 2048
+    uint32_t ctx_len;     // P (committed context tokens in draft ring)
+    uint32_t slot_id;
+    uint32_t num_splits;  // 16
+    float rope_theta;     // 1e7
+    float eps;            // 1e-6
+    float scale;          // 1 / sqrt(128)
+} Q4DflashAttnParams;
+
+typedef struct Q4Topk16Params {
+    uint32_t rows;        // 7
+    uint32_t vocab_size;  // 248320
+    uint32_t top_k;       // 16
+    uint32_t num_chunks;  // 256
+} Q4Topk16Params;
+
+typedef struct Q4DflashWalkParams {
+    uint32_t n_slots;     // 7 (block_size - 1)
+    uint32_t top_k;       // 16
+    uint32_t rank;        // 256
+    uint32_t anchor_token;// bonus token id
+} Q4DflashWalkParams;
+
 #endif // QWEN4MAX_KERNEL_ABI_H

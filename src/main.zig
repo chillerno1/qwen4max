@@ -7,6 +7,9 @@ pub const ple = @import("ple.zig");
 pub const scheduler = @import("scheduler.zig");
 pub const tokenizer = @import("tokenizer.zig");
 pub const weights = @import("weights.zig");
+pub const spec = @import("spec.zig");
+pub const dflash2 = @import("dflash2.zig");
+pub const mtp = @import("mtp.zig");
 pub const engine = @import("engine.zig");
 
 const stdout_print = std.debug.print;
@@ -179,8 +182,24 @@ fn runInspect(allocator: std.mem.Allocator, model_dir: []const u8) !void {
     });
 }
 
+fn resolveDraftModelDir(buf: *[4096]u8, cli_draft: ?[]const u8, model_dir: []const u8) ![]const u8 {
+    if (cli_draft) |d| return d;
+    if (getenv("QWEN4MAX_DRAFT_DIR")) |env_p| return std.mem.span(env_p);
+    // Try sibling `<parent(model_dir)>/Qwen4-35B-A3B-Dflash2`
+    const trimmed = std.mem.trimEnd(u8, model_dir, "/");
+    if (std.mem.lastIndexOfScalar(u8, trimmed, '/')) |slash| {
+        const cand = try bufPrintZ(buf, "{s}/Qwen4-35B-A3B-Dflash2", .{trimmed[0..slash]});
+        var st_buf: [4096]u8 = undefined;
+        const st_file = try bufPrintZ(&st_buf, "{s}/model.safetensors", .{cand});
+        if (safetensors.fileExists(st_file)) return cand;
+    }
+    stdout_print("error: specify --draft-model <dir> or set QWEN4MAX_DRAFT_DIR\n", .{});
+    return error.MissingDraftModelPath;
+}
+
 fn runGenerate(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     var model_arg: ?[]const u8 = null;
+    var draft_arg: ?[]const u8 = null;
     var prompt: []const u8 = "What is 17 * 23? Answer with just the number.";
     var max_tokens: u32 = 64;
     var max_ctx: u32 = 8192;
@@ -188,12 +207,20 @@ fn runGenerate(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     var effort: tokenizer.ReasoningEffort = .off;
     var bit_locked: bool = false;
     var rebuild_cache: bool = false;
+    var spec_mode: spec.SpecMode = .off;
+    var spec_depth: ?u32 = null;
+    var tap_shift: i8 = 0;
+    var mtp_pos_offset: i32 = 0;
+    var verify_parity: bool = false;
 
     var i: usize = 2;
     while (i < args.len) : (i += 1) {
         if (std.mem.eql(u8, args[i], "--model") and i + 1 < args.len) {
             i += 1;
             model_arg = args[i];
+        } else if (std.mem.eql(u8, args[i], "--draft-model") and i + 1 < args.len) {
+            i += 1;
+            draft_arg = args[i];
         } else if (std.mem.eql(u8, args[i], "--prompt") and i + 1 < args.len) {
             i += 1;
             prompt = args[i];
@@ -206,6 +233,26 @@ fn runGenerate(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
         } else if (std.mem.eql(u8, args[i], "--effort") and i + 1 < args.len) {
             i += 1;
             effort = tokenizer.ReasoningEffort.fromString(args[i]) orelse .off;
+        } else if (std.mem.eql(u8, args[i], "--spec") and i + 1 < args.len) {
+            i += 1;
+            if (std.mem.eql(u8, args[i], "dflash2")) {
+                spec_mode = .dflash2;
+            } else if (std.mem.eql(u8, args[i], "mtp")) {
+                spec_mode = .mtp;
+            } else {
+                spec_mode = .off;
+            }
+        } else if (std.mem.eql(u8, args[i], "--spec-depth") and i + 1 < args.len) {
+            i += 1;
+            spec_depth = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--tap-shift") and i + 1 < args.len) {
+            i += 1;
+            tap_shift = try std.fmt.parseInt(i8, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--mtp-pos-offset") and i + 1 < args.len) {
+            i += 1;
+            mtp_pos_offset = try std.fmt.parseInt(i32, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--verify-parity")) {
+            verify_parity = true;
         } else if (std.mem.eql(u8, args[i], "--raw")) {
             use_chat = false;
         } else if (std.mem.eql(u8, args[i], "--bit-locked")) {
@@ -239,33 +286,115 @@ fn runGenerate(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
         .force_rebuild_cache = rebuild_cache,
     });
     defer eng.deinit();
+    eng.dflash_tap_shift = tap_shift;
 
     const gib = 1024.0 * 1024.0 * 1024.0;
     stdout_print("Loaded Qwen4-35B-A3B: GPU trunk={d:.2} GiB (zero-copy mmap), Host-PLE={d:.2} GiB (0 GPU VRAM)\n", .{
         @as(f64, @floatFromInt(eng.weights.mapped_len)) / gib,
         @as(f64, @floatFromInt(eng.weights.ple_host.total_host_bytes)) / gib,
     });
+
+    // Optional baseline reference pass for `--verify-parity`
+    var plain_ids: std.ArrayList(u32) = .empty;
+    defer plain_ids.deinit(allocator);
+    if (verify_parity and spec_mode != .off) {
+        const s0 = try eng.scheduler.acquireSlot(max_tokens);
+        const pf0 = try eng.prefillSlot(s0, prompt_ids);
+        var t0 = pf0.next_token;
+        var p_dec_ms: f64 = 0.0;
+        while (plain_ids.items.len < max_tokens) {
+            if (t0 == tokenizer.SpecialTokens.im_end or t0 == tokenizer.SpecialTokens.endoftext) break;
+            try plain_ids.append(allocator, t0);
+            if (plain_ids.items.len >= max_tokens) break;
+            var next_arr: [1]u32 = undefined;
+            p_dec_ms += try eng.decodeBatch(&.{s0}, &.{t0}, &next_arr);
+            t0 = next_arr[0];
+        }
+        const p_steps = if (plain_ids.items.len > 1) plain_ids.items.len - 1 else 1;
+        stdout_print("Plain baseline: {d} tok in {d:.2} ms ({d:.1} tok/s)\n", .{
+            plain_ids.items.len,
+            p_dec_ms,
+            @as(f64, @floatFromInt(p_steps)) / (@max(p_dec_ms, 0.001) / 1000.0),
+        });
+        eng.resetSlot(s0);
+    }
+
+    var draft_buf: [4096]u8 = undefined;
+    if (spec_mode == .dflash2) {
+        const draft_dir = try resolveDraftModelDir(&draft_buf, draft_arg, model_dir);
+        try eng.attachDFlash2(draft_dir);
+        const df_mib = @as(f64, @floatFromInt(eng.dflash2.?.weights.total_bytes)) / (1024.0 * 1024.0);
+        stdout_print("Attached DFlash2 drafter: {d:.1} MiB BF16 (5L causal conv + CandidateSelector)\n", .{df_mib});
+    } else if (spec_mode == .mtp) {
+        try eng.attachMtp(model_dir);
+        eng.mtp.?.pos_offset = mtp_pos_offset;
+        const mtp_mib = @as(f64, @floatFromInt(eng.mtp.?.weights.total_bytes)) / (1024.0 * 1024.0);
+        stdout_print("Attached built-in MTP head: {d:.1} MiB (1L QSA+MoE, pos_offset={d})\n", .{ mtp_mib, mtp_pos_offset });
+    }
+
     stdout_print("Prompt tokens: {d}\n---\n", .{prompt_ids.len});
 
     const slot_id = try eng.scheduler.acquireSlot(max_tokens);
     const pf = try eng.prefillSlot(slot_id, prompt_ids);
     const pf_tps = @as(f64, @floatFromInt(prompt_ids.len)) / (pf.gpu_ms / 1000.0);
 
+    var out_ids: std.ArrayList(u32) = .empty;
+    defer out_ids.deinit(allocator);
+
     var cur_tok = pf.next_token;
     var gen_count: u32 = 0;
     var dec_gpu_ms: f64 = 0.0;
+    var draft_gpu_ms: f64 = 0.0;
+    var verify_gpu_ms: f64 = 0.0;
+    const default_max_depth: u32 = if (spec_mode == .mtp) 3 else spec.max_spec_drafts;
+    var ctrl = spec.DepthController.initForMode(spec_mode, spec_depth, if (spec_depth) |fd| @max(fd, default_max_depth) else default_max_depth);
 
-    while (gen_count < max_tokens) {
-        if (cur_tok == tokenizer.SpecialTokens.im_end or cur_tok == tokenizer.SpecialTokens.endoftext) break;
-        const piece = tok.id_to_bytes[cur_tok];
-        stdout_print("{s}", .{piece});
-        gen_count += 1;
-        if (gen_count >= max_tokens) break;
+    if (spec_mode == .dflash2 or spec_mode == .mtp) {
+        outer: while (gen_count < max_tokens) {
+            if (cur_tok == tokenizer.SpecialTokens.im_end or cur_tok == tokenizer.SpecialTokens.endoftext) break;
+            stdout_print("{s}", .{tok.id_to_bytes[cur_tok]});
+            try out_ids.append(allocator, cur_tok);
+            gen_count += 1;
+            if (gen_count >= max_tokens) break;
 
-        var next_arr: [1]u32 = undefined;
-        const step_ms = try eng.decodeBatch(&.{slot_id}, &.{cur_tok}, &next_arr);
-        dec_gpu_ms += step_ms;
-        cur_tok = next_arr[0];
+            const rem_toks: u32 = max_tokens - gen_count;
+            const d_want: u32 = @min(ctrl.nextDepth(), if (rem_toks > 1) rem_toks - 1 else 0);
+            var emitted: [engine.max_spec_verify]u32 = undefined;
+            const res = if (spec_mode == .dflash2)
+                try eng.decodeSpecDFlash2Step(slot_id, cur_tok, d_want, &emitted)
+            else
+                try eng.decodeSpecMtpStep(slot_id, cur_tok, d_want, &emitted);
+            dec_gpu_ms += res.total_gpu_ms;
+            draft_gpu_ms += res.draft_gpu_ms;
+            verify_gpu_ms += res.verify_gpu_ms;
+            ctrl.recordCycle(d_want, res.accepted, @floatCast(res.total_gpu_ms));
+
+            // Emit any accepted draft tokens `0 .. emitted_count - 2`
+            if (res.emitted_count > 1) {
+                for (0..res.emitted_count - 1) |j| {
+                    const t_acc = emitted[j];
+                    if (t_acc == tokenizer.SpecialTokens.im_end or t_acc == tokenizer.SpecialTokens.endoftext) break :outer;
+                    stdout_print("{s}", .{tok.id_to_bytes[t_acc]});
+                    try out_ids.append(allocator, t_acc);
+                    gen_count += 1;
+                    if (gen_count >= max_tokens) break :outer;
+                }
+            }
+            cur_tok = emitted[res.emitted_count - 1];
+        }
+    } else {
+        while (gen_count < max_tokens) {
+            if (cur_tok == tokenizer.SpecialTokens.im_end or cur_tok == tokenizer.SpecialTokens.endoftext) break;
+            stdout_print("{s}", .{tok.id_to_bytes[cur_tok]});
+            try out_ids.append(allocator, cur_tok);
+            gen_count += 1;
+            if (gen_count >= max_tokens) break;
+
+            var next_arr: [1]u32 = undefined;
+            const step_ms = try eng.decodeBatch(&.{slot_id}, &.{cur_tok}, &next_arr);
+            dec_gpu_ms += step_ms;
+            cur_tok = next_arr[0];
+        }
     }
 
     const dec_steps = if (gen_count > 1) gen_count - 1 else 1;
@@ -273,6 +402,39 @@ fn runGenerate(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     stdout_print("\n---\nPrefill: {d} tok in {d:.2} ms ({d:.1} tok/s) | Decode: {d} tok in {d:.2} ms ({d:.1} tok/s)\n", .{
         prompt_ids.len, pf.gpu_ms, pf_tps, gen_count, dec_gpu_ms, dec_tps,
     });
+    if (spec_mode != .off and ctrl.cycles > 0) {
+        stdout_print("Spec ({s}): AL={d:.2} tok/cycle | accept={d:.1}% ({d}/{d} over {d} cycles) | draft={d:.2} ms/cyc | verify={d:.2} ms/cyc\n", .{
+            @tagName(spec_mode),
+            ctrl.meanTokensPerCycle(),
+            ctrl.acceptRate() * 100.0,
+            ctrl.total_accepted,
+            ctrl.total_drafted,
+            ctrl.cycles,
+            draft_gpu_ms / @as(f64, @floatFromInt(ctrl.cycles)),
+            verify_gpu_ms / @as(f64, @floatFromInt(ctrl.cycles)),
+        });
+    }
+    if (verify_parity and spec_mode != .off) {
+        const min_len = @min(plain_ids.items.len, out_ids.items.len);
+        var first_diff: ?usize = null;
+        for (0..min_len) |idx| {
+            if (plain_ids.items[idx] != out_ids.items[idx]) {
+                first_diff = idx;
+                break;
+            }
+        }
+        if (first_diff == null and plain_ids.items.len == out_ids.items.len) {
+            stdout_print("Parity Check: {d}/{d} EXACT MATCH!\n", .{ out_ids.items.len, plain_ids.items.len });
+        } else {
+            const idx = first_diff orelse min_len;
+            const p_id: u32 = if (idx < plain_ids.items.len) plain_ids.items[idx] else 0xFFFFFFFF;
+            const s_id: u32 = if (idx < out_ids.items.len) out_ids.items[idx] else 0xFFFFFFFF;
+            stdout_print("Parity Check FAILED at token {d}: plain={d} vs spec={d} (len plain={d}, spec={d})\n", .{
+                idx, p_id, s_id, plain_ids.items.len, out_ids.items.len,
+            });
+            return error.SpecParityMismatch;
+        }
+    }
 }
 
 fn runBenchBatch(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
@@ -390,6 +552,7 @@ fn runProfile(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     const cases = [_]struct { label: []const u8, rows: u32, batched: bool }{
         .{ .label = "C=1 dec ", .rows = 1, .batched = true },
         .{ .label = "C=4 dec ", .rows = 4, .batched = true },
+        .{ .label = "C=8 dec ", .rows = 8, .batched = true },
         .{ .label = "C=16 dec", .rows = 16, .batched = true },
         .{ .label = "512 pf  ", .rows = 512, .batched = false },
         .{ .label = "2048 pf ", .rows = 2048, .batched = false },
@@ -428,7 +591,7 @@ fn printUsage() void {
         \\Commands:
         \\  bench-hw                                  Measure Metal 4.0 NAX BW, BF16 TFLOP/s, INT8 TOP/s
         \\  inspect     --model <dir>                 Inspect checkpoint GPU trunk vs Host-PLE split
-        \\  generate    --model <dir> --prompt "..."  Run text generation (--effort off|low|high|xhigh, --raw, --bit-locked)
+        \\  generate    --model <dir> --prompt "..."  Run text generation (--spec off|dflash2|mtp, --draft-model <dir>, --verify-parity, --bit-locked)
         \\  bench-batch --model <dir> --batch 16      Benchmark C=1..256 continuous batching throughput
         \\  profile     --model <dir> --ctx 512       Hardware GPU stage profiler (C=1, C=4, C=16, 512 prefill)
         \\
@@ -489,6 +652,9 @@ test {
     _ = scheduler;
     _ = tokenizer;
     _ = weights;
+    _ = spec;
+    _ = dflash2;
+    _ = mtp;
     _ = engine;
     _ = @import("kernel_tests.zig");
 }

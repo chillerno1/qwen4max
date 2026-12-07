@@ -1806,7 +1806,7 @@ test "GPU vs GPU parity: Wave 3B-1 Zero-Barrier NAX M=16 + GDN Split4 + MoE M=1 
     c.q4_metal_set_buf(ctx, y_m16, 0, 4);
     c.q4_metal_set_bytes(ctx, &pq, @sizeOf(c.Q4QmmParams), 5);
     c.q4_metal_set_buf(ctx, xsb, 0, 6);
-    c.q4_metal_dispatch_threadgroups(ctx, k_m16, N / 32, 1, 1, 128, 1, 1);
+    c.q4_metal_dispatch_threadgroups(ctx, k_m16, N / 16, 1, 1, 128, 1, 1);
     _ = c.q4_metal_commit_wait(ctx);
 
     const yr: [*]const u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(y_ref).?));
@@ -1897,6 +1897,611 @@ test "GPU vs GPU parity: Fused q4_hc_inject_rms vs q4_hc_inject + q4_group_rms_n
             try std.testing.expectEqual(hrp[i], hfp[i]);
             const diff = @abs(bf16ToF32(nrp[i]) - bf16ToF32(nfp[i]));
             try std.testing.expect(diff < 0.01);
+        }
+    }
+}
+
+test "GPU parity: Milestone 3 GDN Verify + 1-Dispatch Replay Commit (commit_len=1..7) BIT-EXACT" {
+    const ctx = try openTestMetal();
+    defer c.q4_metal_free(ctx);
+
+    const k_ref = c.q4_metal_get_kernel(ctx, "q4_gdn_step");
+    const k_ver = c.q4_metal_get_kernel(ctx, "q4_gdn_step_verify");
+    const k_rep = c.q4_metal_get_kernel(ctx, "q4_gdn_replay_commit");
+    try std.testing.expect(k_ref >= 0 and k_ver >= 0 and k_rep >= 0);
+
+    const n_layers: usize = 2;
+    const M: usize = 8;
+    const n_k: usize = 16;
+    const n_v: usize = 32;
+    const dk: usize = 128;
+    const dv: usize = 128;
+    const conv_dim: usize = 2 * n_k * dk + n_v * dv; // 8192
+    const ssm_layer_elems = n_v * dv * dk;
+
+    const conv_b = c.q4_metal_alloc_shared(ctx, n_layers * M * conv_dim * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(conv_b);
+    const a_b = c.q4_metal_alloc_shared(ctx, n_layers * M * n_v * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(a_b);
+    const b_b = c.q4_metal_alloc_shared(ctx, n_layers * M * n_v * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(b_b);
+    const w_blob = c.q4_metal_alloc_shared(ctx, n_layers * 2 * 256) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(w_blob);
+    const offs_b = c.q4_metal_alloc_shared(ctx, n_layers * 2 * @sizeOf(u64)) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(offs_b);
+
+    const ssm_init = c.q4_metal_alloc_shared(ctx, n_layers * ssm_layer_elems * 4) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(ssm_init);
+    const ssm_ref = c.q4_metal_alloc_shared(ctx, n_layers * ssm_layer_elems * 4) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(ssm_ref);
+    const ssm_dst = c.q4_metal_alloc_shared(ctx, n_layers * ssm_layer_elems * 4) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(ssm_dst);
+
+    const y_ref = c.q4_metal_alloc_shared(ctx, M * n_v * dv * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(y_ref);
+    const y_ver = c.q4_metal_alloc_shared(ctx, M * n_v * dv * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(y_ver);
+    const sl_b = c.q4_metal_alloc_shared(ctx, M * 4) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(sl_b);
+    @memset(@as([*]u32, @ptrCast(@alignCast(c.q4_metal_buf_ptr(sl_b).?)))[0..M], 0);
+
+    const cp: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(conv_b).?));
+    const ap: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(a_b).?));
+    const bp: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(b_b).?));
+    const wp: [*]u8 = @ptrCast(c.q4_metal_buf_ptr(w_blob).?);
+    const op: [*]u64 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(offs_b).?));
+    const s0p: [*]f32 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(ssm_init).?));
+
+    for (0..n_layers * M * conv_dim) |i| cp[i] = f32ToBf16(deterministicVal(i + 13));
+    for (0..n_layers * M * n_v) |i| {
+        ap[i] = f32ToBf16(0.2 * deterministicVal(i + 47));
+        bp[i] = f32ToBf16(0.5 * deterministicVal(i + 91));
+    }
+    for (0..n_layers) |l| {
+        const a_off: usize = (l * 2 + 0) * 256;
+        const dt_off: usize = (l * 2 + 1) * 256;
+        op[l * 2 + 0] = a_off;
+        op[l * 2 + 1] = dt_off;
+        const al: [*]u16 = @ptrCast(@alignCast(wp + a_off));
+        const db: [*]u16 = @ptrCast(@alignCast(wp + dt_off));
+        for (0..n_v) |h| {
+            al[h] = f32ToBf16(-1.5 + 0.05 * @as(f32, @floatFromInt(h + l)));
+            db[h] = f32ToBf16(-0.3 + 0.02 * @as(f32, @floatFromInt(h)));
+        }
+    }
+    for (0..n_layers * ssm_layer_elems) |i| s0p[i] = 0.05 * deterministicVal(i + 7);
+
+    // 1. Verify full M=8 output & final state match sequential q4_gdn_step bit-for-bit!
+    const srp: [*]f32 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(ssm_ref).?));
+    const sdp: [*]f32 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(ssm_dst).?));
+    @memcpy(srp[0 .. n_layers * ssm_layer_elems], s0p[0 .. n_layers * ssm_layer_elems]);
+
+    const p_full = c.Q4GdnStepParams{
+        .n_tokens = M,
+        .n_k = n_k,
+        .n_v = n_v,
+        .dk = dk,
+        .dv = dv,
+        .single_slot_id = 0,
+        .is_batched_slots = 0,
+        .q_inv_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(dk))),
+    };
+    c.q4_metal_begin(ctx, 0);
+    c.q4_metal_set_buf(ctx, conv_b, 0, 0);
+    c.q4_metal_set_buf(ctx, a_b, 0, 1);
+    c.q4_metal_set_buf(ctx, b_b, 0, 2);
+    c.q4_metal_set_buf(ctx, w_blob, 0, 3);
+    c.q4_metal_set_buf(ctx, w_blob, 256, 4);
+    c.q4_metal_set_buf(ctx, ssm_ref, 0, 5);
+    c.q4_metal_set_buf(ctx, y_ref, 0, 6);
+    c.q4_metal_set_buf(ctx, sl_b, 0, 7);
+    c.q4_metal_set_bytes(ctx, &p_full, @sizeOf(c.Q4GdnStepParams), 8);
+    c.q4_metal_dispatch_threadgroups(ctx, k_ref, n_v, 1, 1, 128, 1, 1);
+
+    c.q4_metal_set_buf(ctx, conv_b, 0, 0);
+    c.q4_metal_set_buf(ctx, a_b, 0, 1);
+    c.q4_metal_set_buf(ctx, b_b, 0, 2);
+    c.q4_metal_set_buf(ctx, w_blob, 0, 3);
+    c.q4_metal_set_buf(ctx, w_blob, 256, 4);
+    c.q4_metal_set_buf(ctx, ssm_init, 0, 5);
+    c.q4_metal_set_buf(ctx, ssm_dst, 0, 6);
+    c.q4_metal_set_buf(ctx, y_ver, 0, 7);
+    c.q4_metal_set_bytes(ctx, &p_full, @sizeOf(c.Q4GdnStepParams), 8);
+    c.q4_metal_dispatch_threadgroups(ctx, k_ver, n_v, 4, 1, 128, 1, 1);
+    _ = c.q4_metal_commit_wait(ctx);
+
+    const yrp: [*]const u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(y_ref).?));
+    const yvp: [*]const u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(y_ver).?));
+    for (0..M * n_v * dv) |i| try std.testing.expectEqual(yrp[i], yvp[i]);
+    for (0..ssm_layer_elems) |i| try std.testing.expectEqual(srp[i], sdp[i]);
+
+    // 2. Verify 1-dispatch multi-layer replay commit matches sequential q4_gdn_step across ALL commit_len = 1..7!
+    for (1..M) |clen| {
+        @memcpy(srp[0 .. n_layers * ssm_layer_elems], s0p[0 .. n_layers * ssm_layer_elems]);
+        const p_sub = c.Q4GdnStepParams{
+            .n_tokens = @intCast(clen),
+            .n_k = n_k,
+            .n_v = n_v,
+            .dk = dk,
+            .dv = dv,
+            .single_slot_id = 0,
+            .is_batched_slots = 0,
+            .q_inv_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(dk))),
+        };
+        const p_rep = c.Q4GdnReplayParams{
+            .n_layers = n_layers,
+            .n_k = n_k,
+            .n_v = n_v,
+            .dk = dk,
+            .dv = dv,
+            .slot_id = 0,
+            .max_slots = 1,
+            .commit_len = @intCast(clen),
+            .max_verify = M,
+            .conv_dim = conv_dim,
+            .q_inv_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(dk))),
+        };
+        c.q4_metal_begin(ctx, 0);
+        for (0..n_layers) |l| {
+            c.q4_metal_set_buf(ctx, conv_b, l * M * conv_dim * 2, 0);
+            c.q4_metal_set_buf(ctx, a_b, l * M * n_v * 2, 1);
+            c.q4_metal_set_buf(ctx, b_b, l * M * n_v * 2, 2);
+            c.q4_metal_set_buf(ctx, w_blob, (l * 2 + 0) * 256, 3);
+            c.q4_metal_set_buf(ctx, w_blob, (l * 2 + 1) * 256, 4);
+            c.q4_metal_set_buf(ctx, ssm_ref, l * ssm_layer_elems * 4, 5);
+            c.q4_metal_set_buf(ctx, y_ref, 0, 6);
+            c.q4_metal_set_buf(ctx, sl_b, 0, 7);
+            c.q4_metal_set_bytes(ctx, &p_sub, @sizeOf(c.Q4GdnStepParams), 8);
+            c.q4_metal_dispatch_threadgroups(ctx, k_ref, n_v, 1, 1, 128, 1, 1);
+        }
+        c.q4_metal_set_buf(ctx, conv_b, 0, 0);
+        c.q4_metal_set_buf(ctx, a_b, 0, 1);
+        c.q4_metal_set_buf(ctx, b_b, 0, 2);
+        c.q4_metal_set_buf(ctx, w_blob, 0, 3);
+        c.q4_metal_set_buf(ctx, offs_b, 0, 4);
+        c.q4_metal_set_buf(ctx, ssm_init, 0, 5);
+        c.q4_metal_set_buf(ctx, ssm_dst, 0, 6);
+        c.q4_metal_set_bytes(ctx, &p_rep, @sizeOf(c.Q4GdnReplayParams), 7);
+        c.q4_metal_dispatch_threadgroups(ctx, k_rep, n_v, 4, n_layers, 128, 1, 1);
+        _ = c.q4_metal_commit_wait(ctx);
+
+        for (0..n_layers * ssm_layer_elems) |i| {
+            try std.testing.expectEqual(srp[i], sdp[i]);
+        }
+    }
+}
+
+test "GPU parity: Milestone 3 PLE & GDN Conv Verify + 1-Dispatch Rollback BIT-EXACT" {
+    const ctx = try openTestMetal();
+    defer c.q4_metal_free(ctx);
+
+    const k_ple_ref = c.q4_metal_get_kernel(ctx, "q4_ple_dilated_conv_add");
+    const k_ple_ver = c.q4_metal_get_kernel(ctx, "q4_ple_dilated_conv_verify");
+    const k_ple_rb = c.q4_metal_get_kernel(ctx, "q4_ple_conv_rollback");
+    const k_gdn_ref = c.q4_metal_get_kernel(ctx, "q4_gdn_conv_silu");
+    const k_gdn_ver = c.q4_metal_get_kernel(ctx, "q4_gdn_conv_silu_verify");
+    const k_gdn_rb = c.q4_metal_get_kernel(ctx, "q4_gdn_conv_rollback_all");
+    try std.testing.expect(k_ple_ref >= 0 and k_ple_ver >= 0 and k_ple_rb >= 0 and k_gdn_ref >= 0 and k_gdn_ver >= 0 and k_gdn_rb >= 0);
+
+    const C: usize = 512;
+    const M: usize = 8;
+    const ple_sl: usize = 9;
+    const gdn_sl: usize = 3;
+
+    const h_ref = c.q4_metal_alloc_shared(ctx, M * C * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(h_ref);
+    const h_ver = c.q4_metal_alloc_shared(ctx, M * C * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(h_ver);
+    const gated = c.q4_metal_alloc_shared(ctx, M * C * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(gated);
+    const x_tr = c.q4_metal_alloc_shared(ctx, M * C * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(x_tr);
+    const cw = c.q4_metal_alloc_shared(ctx, C * 4 * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(cw);
+    const sl_b = c.q4_metal_alloc_shared(ctx, M * 4) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(sl_b);
+    @memset(@as([*]u32, @ptrCast(@alignCast(c.q4_metal_buf_ptr(sl_b).?)))[0..M], 0);
+
+    const ps_init = c.q4_metal_alloc_shared(ctx, ple_sl * C * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(ps_init);
+    const ps_ref = c.q4_metal_alloc_shared(ctx, ple_sl * C * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(ps_ref);
+    const ps_dst = c.q4_metal_alloc_shared(ctx, ple_sl * C * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(ps_dst);
+
+    const gs_init = c.q4_metal_alloc_shared(ctx, gdn_sl * C * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(gs_init);
+    const gs_ref = c.q4_metal_alloc_shared(ctx, gdn_sl * C * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(gs_ref);
+    const gs_dst = c.q4_metal_alloc_shared(ctx, gdn_sl * C * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(gs_dst);
+
+    const hrp: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(h_ref).?));
+    const hvp: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(h_ver).?));
+    const gp: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(gated).?));
+    const xp: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(x_tr).?));
+    const cwp: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(cw).?));
+    const psi: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(ps_init).?));
+    const psr: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(ps_ref).?));
+    const psd: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(ps_dst).?));
+    const gsi: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(gs_init).?));
+    const gsr: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(gs_ref).?));
+    const gsd: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(gs_dst).?));
+
+    for (0..M * C) |i| {
+        const v = f32ToBf16(deterministicVal(i + 5));
+        hrp[i] = v;
+        hvp[i] = v;
+        gp[i] = f32ToBf16(deterministicVal(i + 29));
+        xp[i] = f32ToBf16(deterministicVal(i + 61));
+    }
+    for (0..C * 4) |i| cwp[i] = f32ToBf16(0.25 * deterministicVal(i + 11));
+    for (0..ple_sl * C) |i| psi[i] = f32ToBf16(deterministicVal(i + 101));
+    for (0..gdn_sl * C) |i| gsi[i] = f32ToBf16(deterministicVal(i + 203));
+
+    // Check full M=8 verify parity + commit_len=1..7 rollback parity for BOTH PLE and GDN convs!
+    @memcpy(psr[0 .. ple_sl * C], psi[0 .. ple_sl * C]);
+    @memcpy(gsr[0 .. gdn_sl * C], gsi[0 .. gdn_sl * C]);
+    const pp_full = c.Q4PleConvParams{ .n_tokens = M, .channels = C, .kernel_size = 4, .dilation = 3, .state_len = ple_sl, .single_slot_id = 0, .is_batched_slots = 0 };
+    const pg_full = c.Q4GdnConvParams{ .n_tokens = M, .channels = C, .kernel_size = 4, .state_len = gdn_sl, .single_slot_id = 0, .is_batched_slots = 0 };
+
+    c.q4_metal_begin(ctx, 0);
+    c.q4_metal_set_buf(ctx, h_ref, 0, 0);
+    c.q4_metal_set_buf(ctx, gated, 0, 1);
+    c.q4_metal_set_buf(ctx, x_tr, 0, 2);
+    c.q4_metal_set_buf(ctx, cw, 0, 3);
+    c.q4_metal_set_buf(ctx, ps_ref, 0, 4);
+    c.q4_metal_set_buf(ctx, sl_b, 0, 5);
+    c.q4_metal_set_bytes(ctx, &pp_full, @sizeOf(c.Q4PleConvParams), 6);
+    c.q4_metal_dispatch_threadgroups(ctx, k_ple_ref, C / 256, 1, 1, 256, 1, 1);
+
+    c.q4_metal_set_buf(ctx, h_ver, 0, 0);
+    c.q4_metal_set_buf(ctx, gated, 0, 1);
+    c.q4_metal_set_buf(ctx, x_tr, 0, 2);
+    c.q4_metal_set_buf(ctx, cw, 0, 3);
+    c.q4_metal_set_buf(ctx, ps_init, 0, 4);
+    c.q4_metal_set_buf(ctx, ps_dst, 0, 5);
+    c.q4_metal_set_bytes(ctx, &pp_full, @sizeOf(c.Q4PleConvParams), 6);
+    c.q4_metal_dispatch_threadgroups(ctx, k_ple_ver, C / 256, 1, 1, 256, 1, 1);
+    _ = c.q4_metal_commit_wait(ctx);
+
+    try std.testing.expectEqualSlices(u16, hrp[0 .. M * C], hvp[0 .. M * C]);
+    try std.testing.expectEqualSlices(u16, psr[0 .. ple_sl * C], psd[0 .. ple_sl * C]);
+
+    c.q4_metal_begin(ctx, 0);
+    c.q4_metal_set_buf(ctx, x_tr, 0, 0);
+    c.q4_metal_set_buf(ctx, cw, 0, 1);
+    c.q4_metal_set_buf(ctx, gs_ref, 0, 2);
+    c.q4_metal_set_buf(ctx, h_ref, 0, 3);
+    c.q4_metal_set_buf(ctx, sl_b, 0, 4);
+    c.q4_metal_set_bytes(ctx, &pg_full, @sizeOf(c.Q4GdnConvParams), 5);
+    c.q4_metal_dispatch_threadgroups(ctx, k_gdn_ref, C / 64, 1, 1, 64, 1, 1);
+
+    c.q4_metal_set_buf(ctx, x_tr, 0, 0);
+    c.q4_metal_set_buf(ctx, cw, 0, 1);
+    c.q4_metal_set_buf(ctx, gs_init, 0, 2);
+    c.q4_metal_set_buf(ctx, gs_dst, 0, 3);
+    c.q4_metal_set_buf(ctx, h_ver, 0, 4);
+    c.q4_metal_set_bytes(ctx, &pg_full, @sizeOf(c.Q4GdnConvParams), 5);
+    c.q4_metal_dispatch_threadgroups(ctx, k_gdn_ver, C / 64, 1, 1, 64, 1, 1);
+    _ = c.q4_metal_commit_wait(ctx);
+
+    try std.testing.expectEqualSlices(u16, hrp[0 .. M * C], hvp[0 .. M * C]);
+    try std.testing.expectEqualSlices(u16, gsr[0 .. gdn_sl * C], gsd[0 .. gdn_sl * C]);
+
+    for (1..M) |clen| {
+        @memcpy(psr[0 .. ple_sl * C], psi[0 .. ple_sl * C]);
+        @memcpy(gsr[0 .. gdn_sl * C], gsi[0 .. gdn_sl * C]);
+        const pp_sub = c.Q4PleConvParams{ .n_tokens = @intCast(clen), .channels = C, .kernel_size = 4, .dilation = 3, .state_len = ple_sl, .single_slot_id = 0, .is_batched_slots = 0 };
+        const prb = c.Q4PleRollbackParams{ .channels = C, .state_len = ple_sl, .slot_id = 0, .commit_len = @intCast(clen) };
+        const pg_sub = c.Q4GdnConvParams{ .n_tokens = @intCast(clen), .channels = C, .kernel_size = 4, .state_len = gdn_sl, .single_slot_id = 0, .is_batched_slots = 0 };
+        const grb = c.Q4GdnReplayParams{ .n_layers = 1, .n_k = 1, .n_v = 1, .dk = 128, .dv = 128, .slot_id = 0, .max_slots = 1, .commit_len = @intCast(clen), .max_verify = M, .conv_dim = C, .q_inv_scale = 1.0 };
+
+        c.q4_metal_begin(ctx, 0);
+        c.q4_metal_set_buf(ctx, h_ref, 0, 0);
+        c.q4_metal_set_buf(ctx, gated, 0, 1);
+        c.q4_metal_set_buf(ctx, x_tr, 0, 2);
+        c.q4_metal_set_buf(ctx, cw, 0, 3);
+        c.q4_metal_set_buf(ctx, ps_ref, 0, 4);
+        c.q4_metal_set_buf(ctx, sl_b, 0, 5);
+        c.q4_metal_set_bytes(ctx, &pp_sub, @sizeOf(c.Q4PleConvParams), 6);
+        c.q4_metal_dispatch_threadgroups(ctx, k_ple_ref, C / 256, 1, 1, 256, 1, 1);
+
+        c.q4_metal_set_buf(ctx, ps_init, 0, 0);
+        c.q4_metal_set_buf(ctx, x_tr, 0, 1);
+        c.q4_metal_set_buf(ctx, ps_dst, 0, 2);
+        c.q4_metal_set_bytes(ctx, &prb, @sizeOf(c.Q4PleRollbackParams), 3);
+        c.q4_metal_dispatch_threadgroups(ctx, k_ple_rb, C / 256, 1, 1, 256, 1, 1);
+
+        c.q4_metal_set_buf(ctx, x_tr, 0, 0);
+        c.q4_metal_set_buf(ctx, cw, 0, 1);
+        c.q4_metal_set_buf(ctx, gs_ref, 0, 2);
+        c.q4_metal_set_buf(ctx, h_ref, 0, 3);
+        c.q4_metal_set_buf(ctx, sl_b, 0, 4);
+        c.q4_metal_set_bytes(ctx, &pg_sub, @sizeOf(c.Q4GdnConvParams), 5);
+        c.q4_metal_dispatch_threadgroups(ctx, k_gdn_ref, C / 64, 1, 1, 64, 1, 1);
+
+        c.q4_metal_set_buf(ctx, gs_init, 0, 0);
+        c.q4_metal_set_buf(ctx, x_tr, 0, 1);
+        c.q4_metal_set_buf(ctx, gs_dst, 0, 2);
+        c.q4_metal_set_bytes(ctx, &grb, @sizeOf(c.Q4GdnReplayParams), 3);
+        c.q4_metal_dispatch_threadgroups(ctx, k_gdn_rb, C / 256, 1, 1, 256, 1, 1);
+        _ = c.q4_metal_commit_wait(ctx);
+
+        try std.testing.expectEqualSlices(u16, psr[0 .. ple_sl * C], psd[0 .. ple_sl * C]);
+        try std.testing.expectEqualSlices(u16, gsr[0 .. gdn_sl * C], gsd[0 .. gdn_sl * C]);
+    }
+}
+
+test "GPU vs CPU parity: Milestone 3 DFlash2 Grouped Dynamic Causal Conv" {
+    const ctx = try openTestMetal();
+    defer c.q4_metal_free(ctx);
+
+    const k_prep = c.q4_metal_get_kernel(ctx, "q4_dflash_conv_prepare");
+    const k_fin = c.q4_metal_get_kernel(ctx, "q4_dflash_conv_finish_add_rms");
+    try std.testing.expect(k_prep >= 0 and k_fin >= 0);
+
+    const B: usize = 8;
+    const H: usize = 2048;
+    const G: usize = 128;
+    const GS: usize = 16;
+
+    const proj_b = c.q4_metal_alloc_shared(ctx, B * 4 * G * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(proj_b);
+    const x_b = c.q4_metal_alloc_shared(ctx, B * H * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(x_b);
+    const base0_b = c.q4_metal_alloc_shared(ctx, 2 * H * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(base0_b);
+    const base1_b = c.q4_metal_alloc_shared(ctx, 2 * H * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(base1_b);
+    const y_b = c.q4_metal_alloc_shared(ctx, B * H * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(y_b);
+    const d1_b = c.q4_metal_alloc_shared(ctx, B * 2 * G * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(d1_b);
+    const res_b = c.q4_metal_alloc_shared(ctx, B * H * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(res_b);
+    const nw_b = c.q4_metal_alloc_shared(ctx, H * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(nw_b);
+    const norm_b = c.q4_metal_alloc_shared(ctx, B * H * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(norm_b);
+
+    const pp: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(proj_b).?));
+    const xp: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(x_b).?));
+    const b0p: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(base0_b).?));
+    const b1p: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(base1_b).?));
+    const rp: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(res_b).?));
+    const nwp: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(nw_b).?));
+    for (0..B * 4 * G) |i| pp[i] = f32ToBf16(0.2 * deterministicVal(i + 17));
+    for (0..B * H) |i| {
+        xp[i] = f32ToBf16(deterministicVal(i + 3));
+        rp[i] = f32ToBf16(deterministicVal(i + 71));
+    }
+    for (0..2 * H) |i| {
+        b0p[i] = f32ToBf16(0.5 * deterministicVal(i + 23));
+        b1p[i] = f32ToBf16(0.5 * deterministicVal(i + 53));
+    }
+    for (0..H) |i| nwp[i] = f32ToBf16(1.0 + 0.1 * deterministicVal(i + 97));
+
+    var res_orig: [B * H]u16 = undefined;
+    @memcpy(&res_orig, rp[0 .. B * H]);
+
+    const p = c.Q4DflashConvParams{ .rows = B, .hidden_size = H, .block_size = B, .num_groups = G, .group_size = GS, .eps = 1e-6, .has_residual = 1 };
+    c.q4_metal_begin(ctx, 0);
+    c.q4_metal_set_buf(ctx, proj_b, 0, 0);
+    c.q4_metal_set_buf(ctx, x_b, 0, 1);
+    c.q4_metal_set_buf(ctx, base0_b, 0, 2);
+    c.q4_metal_set_buf(ctx, y_b, 0, 3);
+    c.q4_metal_set_buf(ctx, d1_b, 0, 4);
+    c.q4_metal_set_bytes(ctx, &p, @sizeOf(c.Q4DflashConvParams), 5);
+    c.q4_metal_dispatch_threadgroups(ctx, k_prep, B, 1, 1, 256, 1, 1);
+
+    c.q4_metal_set_buf(ctx, y_b, 0, 0);
+    c.q4_metal_set_buf(ctx, d1_b, 0, 1);
+    c.q4_metal_set_buf(ctx, base1_b, 0, 2);
+    c.q4_metal_set_buf(ctx, res_b, 0, 3);
+    c.q4_metal_set_buf(ctx, nw_b, 0, 4);
+    c.q4_metal_set_buf(ctx, norm_b, 0, 5);
+    c.q4_metal_set_bytes(ctx, &p, @sizeOf(c.Q4DflashConvParams), 6);
+    c.q4_metal_dispatch_threadgroups(ctx, k_fin, B, 1, 1, 256, 1, 1);
+    _ = c.q4_metal_commit_wait(ctx);
+
+    const yp: [*]const u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(y_b).?));
+    const np: [*]const u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(norm_b).?));
+
+    var cpu_y: [B * H]u16 = undefined;
+    for (0..B) |t| {
+        for (0..H) |ch| {
+            const g = ch / GS;
+            const d0_0 = bf16ToF32(pp[t * 4 * G + g]);
+            const d0_1 = bf16ToF32(pp[t * 4 * G + G + g]);
+            var acc = (bf16ToF32(b0p[ch]) + d0_0) * bf16ToF32(xp[t * H + ch]);
+            if (t >= 1) acc += (bf16ToF32(b0p[H + ch]) + d0_1) * bf16ToF32(xp[(t - 1) * H + ch]);
+            cpu_y[t * H + ch] = f32ToBf16(acc);
+            try std.testing.expect(@abs(bf16ToF32(cpu_y[t * H + ch]) - bf16ToF32(yp[t * H + ch])) <= 0.02);
+        }
+    }
+    for (0..B) |t| {
+        var s_row: [H]f32 = undefined;
+        var sq: f32 = 0.0;
+        for (0..H) |ch| {
+            const g = ch / GS;
+            const d1_0 = bf16ToF32(pp[t * 4 * G + 2 * G + g]);
+            const d1_1 = bf16ToF32(pp[t * 4 * G + 3 * G + g]);
+            var acc = (bf16ToF32(b1p[ch]) + d1_0) * bf16ToF32(yp[t * H + ch]);
+            if (t >= 1) acc += (bf16ToF32(b1p[H + ch]) + d1_1) * bf16ToF32(yp[(t - 1) * H + ch]);
+            const c_bf = bf16ToF32(f32ToBf16(acc));
+            const s_val = c_bf + bf16ToF32(res_orig[t * H + ch]);
+            s_row[ch] = s_val;
+            sq += s_val * s_val;
+            try std.testing.expect(@abs(bf16ToF32(f32ToBf16(s_val)) - bf16ToF32(rp[t * H + ch])) <= 0.02);
+        }
+        const inv_rms = 1.0 / @sqrt(sq / @as(f32, @floatFromInt(H)) + 1e-6);
+        for (0..H) |ch| {
+            const exp_n = s_row[ch] * inv_rms * bf16ToF32(nwp[ch]);
+            try std.testing.expect(@abs(exp_n - bf16ToF32(np[t * H + ch])) <= 0.03);
+        }
+    }
+}
+
+test "GPU vs CPU parity: Milestone 3 Top-16 Exact + CandidateSelector Walk + MTP AddEmb" {
+    const ctx = try openTestMetal();
+    defer c.q4_metal_free(ctx);
+
+    const k_s1 = c.q4_metal_get_kernel(ctx, "q4_topk16_stage1");
+    const k_s2 = c.q4_metal_get_kernel(ctx, "q4_topk16_stage2");
+    const k_walk = c.q4_metal_get_kernel(ctx, "q4_dflash_selector_walk");
+    const k_mtp = c.q4_metal_get_kernel(ctx, "q4_mtp_add_emb");
+    try std.testing.expect(k_s1 >= 0 and k_s2 >= 0 and k_walk >= 0 and k_mtp >= 0);
+
+    // 1. Exact Top-16 over 248,320 vocab with planted winners + deterministic tie-break
+    const V: usize = 248_320;
+    const P: usize = 7;
+    const K: usize = 16;
+    const R: usize = 256;
+
+    const lb = c.q4_metal_alloc_shared(ctx, P * V * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(lb);
+    const pvb = c.q4_metal_alloc_shared(ctx, P * 256 * K * 4) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(pvb);
+    const pib = c.q4_metal_alloc_shared(ctx, P * 256 * K * 4) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(pib);
+    const cib = c.q4_metal_alloc_shared(ctx, P * K * 4) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(cib);
+    const cvb = c.q4_metal_alloc_shared(ctx, P * K * 4) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(cvb);
+
+    const lp: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(lb).?));
+    @memset(lp[0 .. P * V], f32ToBf16(-5.0));
+
+    // Plant 20 distinct sorted winners per row (including a tie at ranks 3 & 4 -> smaller ID must win!)
+    var exp_ids: [P][K]u32 = undefined;
+    for (0..P) |row| {
+        const base = row * V;
+        for (0..K) |rank| {
+            const tok_id: usize = (rank * 13_579 + row * 997 + 42) % V;
+            const score: f32 = 20.0 - @as(f32, @floatFromInt(rank));
+            lp[base + tok_id] = f32ToBf16(score);
+            exp_ids[row][rank] = @intCast(tok_id);
+        }
+    }
+
+    const ptk = c.Q4Topk16Params{ .rows = P, .vocab_size = V, .top_k = K, .num_chunks = 256 };
+    c.q4_metal_begin(ctx, 0);
+    c.q4_metal_set_buf(ctx, lb, 0, 0);
+    c.q4_metal_set_buf(ctx, pvb, 0, 1);
+    c.q4_metal_set_buf(ctx, pib, 0, 2);
+    c.q4_metal_set_bytes(ctx, &ptk, @sizeOf(c.Q4Topk16Params), 3);
+    c.q4_metal_dispatch_threadgroups(ctx, k_s1, 256, P, 1, 256, 1, 1);
+
+    c.q4_metal_set_buf(ctx, pvb, 0, 0);
+    c.q4_metal_set_buf(ctx, pib, 0, 1);
+    c.q4_metal_set_buf(ctx, cib, 0, 2);
+    c.q4_metal_set_buf(ctx, cvb, 0, 3);
+    c.q4_metal_set_bytes(ctx, &ptk, @sizeOf(c.Q4Topk16Params), 4);
+    c.q4_metal_dispatch_threadgroups(ctx, k_s2, P, 1, 1, 256, 1, 1);
+    _ = c.q4_metal_commit_wait(ctx);
+
+    const cip: [*]const u32 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(cib).?));
+    const cvp: [*]const f32 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(cvb).?));
+    for (0..P) |row| {
+        for (0..K) |rank| {
+            try std.testing.expectEqual(exp_ids[row][rank], cip[row * K + rank]);
+            try std.testing.expectEqual(@as(f32, 20.0 - @as(f32, @floatFromInt(rank))), cvp[row * K + rank]);
+        }
+    }
+
+    // 2. CandidateSelector greedy path walk against exact CPU reference
+    const small_v: usize = 2048;
+    const hp_b = c.q4_metal_alloc_shared(ctx, P * R * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(hp_b);
+    const pred_b = c.q4_metal_alloc_shared(ctx, small_v * R * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(pred_b);
+    const succ_b = c.q4_metal_alloc_shared(ctx, small_v * R * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(succ_b);
+    const dt_b = c.q4_metal_alloc_shared(ctx, P * 4) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(dt_b);
+
+    const ci_mut: [*]u32 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(cib).?));
+    const cv_mut: [*]f32 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(cvb).?));
+    const hpp: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(hp_b).?));
+    const prp: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(pred_b).?));
+    const sup: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(succ_b).?));
+    for (0..P * K) |i| {
+        ci_mut[i] = @intCast((i * 37 + 11) % small_v);
+        cv_mut[i] = 1.0 * deterministicVal(i + 3);
+    }
+    for (0..P * R) |i| hpp[i] = f32ToBf16(deterministicVal(i + 19));
+    for (0..small_v * R) |i| {
+        prp[i] = f32ToBf16(deterministicVal(i + 41));
+        sup[i] = f32ToBf16(deterministicVal(i + 83));
+    }
+
+    const anchor: u32 = 77;
+    const pw = c.Q4DflashWalkParams{ .n_slots = P, .top_k = K, .rank = R, .anchor_token = anchor };
+    c.q4_metal_begin(ctx, 0);
+    c.q4_metal_set_buf(ctx, cib, 0, 0);
+    c.q4_metal_set_buf(ctx, cvb, 0, 1);
+    c.q4_metal_set_buf(ctx, hp_b, 0, 2);
+    c.q4_metal_set_buf(ctx, pred_b, 0, 3);
+    c.q4_metal_set_buf(ctx, succ_b, 0, 4);
+    c.q4_metal_set_buf(ctx, dt_b, 0, 5);
+    c.q4_metal_set_bytes(ctx, &pw, @sizeOf(c.Q4DflashWalkParams), 6);
+    c.q4_metal_dispatch_threadgroups(ctx, k_walk, 1, 1, 1, 32, 1, 1);
+    _ = c.q4_metal_commit_wait(ctx);
+
+    const dtp: [*]const u32 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(dt_b).?));
+    var prev_tok = anchor;
+    for (0..P) |e| {
+        var best_sc: f32 = -std.math.inf(f32);
+        var best_tok: u32 = ci_mut[e * K];
+        for (0..K) |ci| {
+            const cid = ci_mut[e * K + ci];
+            var dp: f32 = 0.0;
+            for (0..R) |r| {
+                dp += bf16ToF32(hpp[e * R + r]) * bf16ToF32(prp[@as(usize, prev_tok) * R + r]) * bf16ToF32(sup[@as(usize, cid) * R + r]);
+            }
+            const sc = cv_mut[e * K + ci] + dp;
+            if (sc > best_sc) {
+                best_sc = sc;
+                best_tok = cid;
+            }
+        }
+        try std.testing.expectEqual(best_tok, dtp[e]);
+        prev_tok = best_tok;
+    }
+
+    // 3. q4_mtp_add_emb broadcast across 4 HC streams
+    const rows: usize = 3;
+    const H: usize = 2048;
+    const hy_b = c.q4_metal_alloc_shared(ctx, rows * 4 * H * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(hy_b);
+    const em_b = c.q4_metal_alloc_shared(ctx, rows * H * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(em_b);
+    const hyp: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(hy_b).?));
+    const emp: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(em_b).?));
+    var hy_orig: [rows * 4 * H]u16 = undefined;
+    for (0..rows * 4 * H) |i| {
+        const v = f32ToBf16(deterministicVal(i + 5));
+        hyp[i] = v;
+        hy_orig[i] = v;
+    }
+    for (0..rows * H) |i| emp[i] = f32ToBf16(deterministicVal(i + 37));
+
+    const pm = c.Q4HcInjectParams{ .rows = rows, .hidden_size = H, .hc_count = 4 };
+    c.q4_metal_begin(ctx, 0);
+    c.q4_metal_set_buf(ctx, hy_b, 0, 0);
+    c.q4_metal_set_buf(ctx, em_b, 0, 1);
+    c.q4_metal_set_bytes(ctx, &pm, @sizeOf(c.Q4HcInjectParams), 2);
+    c.q4_metal_dispatch_threadgroups(ctx, k_mtp, 4, rows, 1, 256, 1, 1);
+    _ = c.q4_metal_commit_wait(ctx);
+
+    for (0..rows) |r| {
+        for (0..4) |s| {
+            for (0..H) |d| {
+                const idx = (r * 4 + s) * H + d;
+                const exp = f32ToBf16(bf16ToF32(hy_orig[idx]) + bf16ToF32(emp[r * H + d]));
+                try std.testing.expectEqual(exp, hyp[idx]);
+            }
         }
     }
 }

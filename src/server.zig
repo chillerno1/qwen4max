@@ -23,6 +23,7 @@ pub const FinishReason = enum {
     none,
     stop,
     length,
+    tool_calls,
     cancelled,
     err,
 
@@ -30,6 +31,7 @@ pub const FinishReason = enum {
         return switch (self) {
             .stop => "stop",
             .length => "length",
+            .tool_calls => "tool_calls",
             .cancelled => "stop",
             .err => "stop",
             .none => "stop",
@@ -40,34 +42,151 @@ pub const FinishReason = enum {
 pub const DeltaKind = enum {
     reasoning,
     content,
+    tool_call,
 };
 
-/// UTF-8 safe streaming token splitter that separates `<think>...</think>` into `reasoning_content` vs `content`.
+pub const ParsedToolCall = struct {
+    id: []u8,
+    name: []u8,
+    arguments_json: []u8,
+};
+
+/// Parse Qwen4 `<function=NAME>\n<parameter=KEY>\nVAL\n</parameter>\n</function>` body (or JSON fallback)
+/// into an OpenAI-compatible `ParsedToolCall` (`encoding_qwen4.py` parity).
+pub fn parseQwenToolCall(
+    alloc: std.mem.Allocator,
+    raw_body: []const u8,
+    req_id: u64,
+    tc_idx: usize,
+) !?ParsedToolCall {
+    const trimmed = std.mem.trim(u8, raw_body, " \t\r\n");
+    if (trimmed.len == 0) return null;
+
+    var id_buf: [64]u8 = undefined;
+    const call_id = try alloc.dupe(u8, try std.fmt.bufPrint(&id_buf, "call_{d}_{d}", .{ req_id, tc_idx }));
+
+    // Primary Qwen4 XML-ish format: `<function=NAME> ... <parameter=K>\nV\n</parameter> ... </function>`
+    if (std.mem.indexOf(u8, trimmed, "<function=")) |fn_pos| {
+        const name_start = fn_pos + "<function=".len;
+        const name_end = std.mem.indexOfScalarPos(u8, trimmed, name_start, '>') orelse return null;
+        const fn_name = std.mem.trim(u8, trimmed[name_start..name_end], " \t\r\n");
+        if (fn_name.len == 0) return null;
+
+        const body_start = name_end + 1;
+        const body_end = std.mem.indexOfPos(u8, trimmed, body_start, "</function>") orelse trimmed.len;
+        const body = trimmed[body_start..body_end];
+
+        var args_json: std.ArrayList(u8) = .empty;
+        try args_json.append(alloc, '{');
+        var param_count: usize = 0;
+        var cursor: usize = 0;
+        while (std.mem.indexOfPos(u8, body, cursor, "<parameter=")) |p_pos| {
+            const k_start = p_pos + "<parameter=".len;
+            const k_end = std.mem.indexOfScalarPos(u8, body, k_start, '>') orelse break;
+            const key = std.mem.trim(u8, body[k_start..k_end], " \t\r\n");
+            var v_start = k_end + 1;
+            // Strip single leading `\r\n` or `\n` right after `<parameter=key>`
+            if (v_start < body.len and body[v_start] == '\r') v_start += 1;
+            if (v_start < body.len and body[v_start] == '\n') v_start += 1;
+
+            const close_pos = std.mem.indexOfPos(u8, body, v_start, "</parameter>") orelse body.len;
+            var v_end = close_pos;
+            // Strip single trailing `\n` or `\r\n` right before `</parameter>`
+            if (v_end > v_start and body[v_end - 1] == '\n') v_end -= 1;
+            if (v_end > v_start and body[v_end - 1] == '\r') v_end -= 1;
+            const val_raw = body[v_start..v_end];
+
+            if (param_count > 0) try args_json.append(alloc, ',');
+            try appendJsonString(alloc, &args_json, key);
+            try args_json.append(alloc, ':');
+
+            // Match `encoding_qwen4.py`: try `json.loads(val)` first; fallback to JSON string!
+            const val_trim = std.mem.trim(u8, val_raw, " \t\r\n");
+            var is_valid_json = false;
+            if (val_trim.len > 0) {
+                if (std.json.parseFromSlice(std.json.Value, alloc, val_trim, .{})) |pv| {
+                    pv.deinit();
+                    is_valid_json = true;
+                } else |_| {}
+            }
+            if (is_valid_json) {
+                try args_json.appendSlice(alloc, val_trim);
+            } else {
+                try appendJsonString(alloc, &args_json, val_raw);
+            }
+            param_count += 1;
+            cursor = if (close_pos < body.len) close_pos + "</parameter>".len else body.len;
+        }
+        try args_json.append(alloc, '}');
+
+        return .{
+            .id = call_id,
+            .name = try alloc.dupe(u8, fn_name),
+            .arguments_json = try args_json.toOwnedSlice(alloc),
+        };
+    }
+
+    // Defensive fallback: JSON `{"name": "...", "arguments": {...}}`
+    if (std.json.parseFromSlice(std.json.Value, alloc, trimmed, .{})) |pv| {
+        defer pv.deinit();
+        if (pv.value == .object) {
+            if (pv.value.object.get("name")) |nv| {
+                if (nv == .string and nv.string.len > 0) {
+                    const args_str: []u8 = if (pv.value.object.get("arguments")) |av| switch (av) {
+                        .string => |s| try alloc.dupe(u8, s),
+                        else => try std.json.Stringify.valueAlloc(alloc, av, .{}),
+                    } else try alloc.dupe(u8, "{}");
+                    return .{
+                        .id = call_id,
+                        .name = try alloc.dupe(u8, nv.string),
+                        .arguments_json = args_str,
+                    };
+                }
+            }
+        }
+    } else |_| {}
+
+    return null;
+}
+
+/// UTF-8 safe streaming token splitter that separates `<think>...</think>` into `reasoning_content`,
+/// `<tool_call>...</tool_call>` into structured OpenAI `tool_calls`, and normal text into `content`.
 pub const StreamSplitter = struct {
     in_think: bool = false,
+    in_tool_call: bool = false,
     strip_leading_nl: bool = false,
     utf8_buf: [8]u8 = undefined,
     utf8_len: usize = 0,
+    tool_buf: std.ArrayList(u8) = .empty,
 
     pub fn init(effort: tokenizer.ReasoningEffort, is_chat: bool) StreamSplitter {
         return .{
             .in_think = is_chat and (effort != .off),
+            .in_tool_call = false,
             .strip_leading_nl = false,
         };
     }
 
     pub const SplitEmit = struct {
         kind: DeltaKind,
-        len: usize,
+        len: usize = 0,
         buf: [512]u8 = undefined,
+        tool_call: ?ParsedToolCall = null,
 
         pub fn slice(self: *const SplitEmit) []const u8 {
             return self.buf[0..self.len];
         }
     };
 
-    /// Push one generated token ID and return any complete UTF-8 text chunk (reasoning or content).
-    pub fn pushToken(self: *StreamSplitter, tok: *const tokenizer.Tokenizer, tid: u32) ?SplitEmit {
+    /// Push one generated token ID and return any complete UTF-8 text chunk or completed `tool_call`.
+    pub fn pushToken(
+        self: *StreamSplitter,
+        alloc: std.mem.Allocator,
+        tok: *const tokenizer.Tokenizer,
+        tid: u32,
+        req_id: u64,
+        tc_idx: usize,
+    ) !?SplitEmit {
         if (tid == tokenizer.SpecialTokens.think_start) {
             const flushed = self.flushPending();
             self.in_think = true;
@@ -80,10 +199,31 @@ pub const StreamSplitter = struct {
             self.strip_leading_nl = true;
             return flushed;
         }
+        if (tid == tokenizer.SpecialTokens.tool_call_start) {
+            const flushed = self.flushPending();
+            self.in_tool_call = true;
+            self.tool_buf.clearRetainingCapacity();
+            return flushed;
+        }
+        if (tid == tokenizer.SpecialTokens.tool_call_end) {
+            self.in_tool_call = false;
+            self.strip_leading_nl = true;
+            if (try parseQwenToolCall(alloc, self.tool_buf.items, req_id, tc_idx)) |tc| {
+                self.tool_buf.clearRetainingCapacity();
+                return SplitEmit{ .kind = .tool_call, .tool_call = tc };
+            }
+            self.tool_buf.clearRetainingCapacity();
+            return null;
+        }
         if (tid >= tok.num_base_tokens) return null; // skip control/special tokens
 
         const raw = tok.id_to_bytes[tid];
         if (raw.len == 0) return null;
+
+        if (self.in_tool_call) {
+            try self.tool_buf.appendSlice(alloc, raw);
+            return null;
+        }
 
         var emit = SplitEmit{
             .kind = if (self.in_think) .reasoning else .content,
@@ -102,7 +242,7 @@ pub const StreamSplitter = struct {
         @memcpy(combined[comb_len .. comb_len + copy_n], raw[0..copy_n]);
         comb_len += copy_n;
 
-        // Trim leading newlines right after `</think>`
+        // Trim leading newlines right after `</think>` or `</tool_call>`
         var start: usize = 0;
         if (self.strip_leading_nl) {
             while (start < comb_len and (combined[start] == '\n' or combined[start] == '\r')) : (start += 1) {}
@@ -799,19 +939,21 @@ pub const Server = struct {
             if (sv == .integer and sv.integer > 0) params.seed = @intCast(sv.integer);
         }
 
-        // Reasoning effort (`reasoning_effort` or `chat_template_kwargs.enable_thinking`)
+        // Reasoning effort (`reasoning_effort`, top-level `enable_thinking`, or `chat_template_kwargs.enable_thinking`)
         var effort: tokenizer.ReasoningEffort = .off;
         if (obj.get("reasoning_effort")) |ev| {
             if (ev == .string) effort = tokenizer.ReasoningEffort.fromString(ev.string) orelse .off;
+        } else if (obj.get("enable_thinking")) |et| {
+            if (et == .bool) effort = if (et.bool) .high else .off;
         } else if (obj.get("chat_template_kwargs")) |ctk| {
             if (ctk == .object) {
                 if (ctk.object.get("enable_thinking")) |et| {
-                    if (et == .bool and et.bool) effort = .high;
+                    if (et == .bool) effort = if (et.bool) .high else .off;
                 }
             }
         }
 
-        // Encode prompt tokens (chat messages or raw completion prompt)
+        // Encode prompt tokens (chat messages + optional OpenAI tools, or raw completion prompt)
         const prompt_ids: []u32 = if (is_chat) blk: {
             const mv = obj.get("messages") orelse {
                 try sendJsonError(fd, alloc, 400, "missing 'messages' array");
@@ -821,19 +963,68 @@ pub const Server = struct {
                 try sendJsonError(fd, alloc, 400, "'messages' must be a non-empty array");
                 return;
             }
+
+            // Normalize optional OpenAI `tools` definitions into compact JSON lines
+            var tools_json: std.ArrayList([]const u8) = .empty;
+            if (obj.get("tools")) |tv| {
+                if (tv == .array) {
+                    for (tv.array.items) |titem| {
+                        if (titem != .object) continue;
+                        if (titem.object.get("function")) |fn_val| {
+                            var wrapped: std.ArrayList(u8) = .empty;
+                            try wrapped.appendSlice(alloc, "{\"type\":\"function\",\"function\":");
+                            try wrapped.appendSlice(alloc, try std.json.Stringify.valueAlloc(alloc, fn_val, .{}));
+                            try wrapped.append(alloc, '}');
+                            try tools_json.append(alloc, wrapped.items);
+                        } else {
+                            var wrapped: std.ArrayList(u8) = .empty;
+                            try wrapped.appendSlice(alloc, "{\"type\":\"function\",\"function\":");
+                            try wrapped.appendSlice(alloc, try std.json.Stringify.valueAlloc(alloc, titem, .{}));
+                            try wrapped.append(alloc, '}');
+                            try tools_json.append(alloc, wrapped.items);
+                        }
+                    }
+                }
+            }
+
             var msgs: std.ArrayList(tokenizer.ChatMessage) = .empty;
             for (mv.array.items) |item| {
                 if (item != .object) continue;
                 const role = if (item.object.get("role")) |r| (if (r == .string) r.string else "user") else "user";
                 const content_txt = try extractMessageContent(alloc, item.object.get("content"));
-                const rc: ?[]const u8 = if (item.object.get("reasoning_content")) |rcv| (if (rcv == .string) rcv.string else null) else null;
+                const rc_val = item.object.get("reasoning_content") orelse item.object.get("reasoning");
+                const rc: ?[]const u8 = if (rc_val) |rcv| (if (rcv == .string) rcv.string else null) else null;
+
+                var msg_tcs: std.ArrayList(tokenizer.ToolCall) = .empty;
+                if (item.object.get("tool_calls")) |tcv| {
+                    if (tcv == .array) {
+                        for (tcv.array.items) |tci| {
+                            if (tci != .object) continue;
+                            const tc_id = if (tci.object.get("id")) |iv| (if (iv == .string) iv.string else "") else "";
+                            if (tci.object.get("function")) |fv| {
+                                if (fv == .object) {
+                                    const fname = if (fv.object.get("name")) |nv| (if (nv == .string) nv.string else "") else "";
+                                    const fargs: []const u8 = if (fv.object.get("arguments")) |av| switch (av) {
+                                        .string => |s| s,
+                                        else => try std.json.Stringify.valueAlloc(alloc, av, .{}),
+                                    } else "{}";
+                                    if (fname.len > 0) {
+                                        try msg_tcs.append(alloc, .{ .id = tc_id, .name = fname, .arguments_json = fargs });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 try msgs.append(alloc, .{
                     .role = role,
                     .content = content_txt,
                     .reasoning_content = rc,
+                    .tool_calls = msg_tcs.items,
                 });
             }
-            break :blk try self.tok.encodeChat(self.allocator, msgs.items, effort, true);
+            break :blk try self.tok.encodeChatWithTools(self.allocator, msgs.items, tools_json.items, effort, true);
         } else blk: {
             const pv = obj.get("prompt") orelse {
                 try sendJsonError(fd, alloc, 400, "missing 'prompt' field");
@@ -907,6 +1098,7 @@ pub const Server = struct {
 
             var sent_role = false;
             var stop_hit = false;
+            var tool_call_count: usize = 0;
             var content_tail: std.ArrayList(u8) = .empty;
             var chunk_buf: std.ArrayList(u8) = .empty;
 
@@ -936,7 +1128,17 @@ pub const Server = struct {
                 _ = c.pthread_mutex_unlock(&req.mu);
 
                 for (batch_toks[0..n_batch]) |tid| {
-                    if (splitter.pushToken(self.tok, tid)) |em| {
+                    if (try splitter.pushToken(alloc, self.tok, tid, req.id, tool_call_count)) |em| {
+                        if (em.kind == .tool_call) {
+                            if (em.tool_call) |tc| {
+                                chunk_buf.clearRetainingCapacity();
+                                try formatSseToolCall(alloc, &chunk_buf, req_id_str, created, req.model_name, !sent_role, tool_call_count, tc);
+                                sent_role = true;
+                                tool_call_count += 1;
+                                if (!sendAll(fd, chunk_buf.items)) return;
+                            }
+                            continue;
+                        }
                         var txt = em.slice();
                         if (em.kind == .content and req.num_stops > 0) {
                             try content_tail.appendSlice(alloc, txt);
@@ -971,7 +1173,8 @@ pub const Server = struct {
 
             // Final finish_reason chunk + optional usage + `[DONE]`
             _ = c.pthread_mutex_lock(&req.mu);
-            const fin = if (stop_hit) FinishReason.stop else req.finish_reason;
+            const raw_fin = if (stop_hit) FinishReason.stop else req.finish_reason;
+            const fin: FinishReason = if (tool_call_count > 0 and raw_fin != .length) .tool_calls else raw_fin;
             const p_toks = req.prompt_tokens;
             const c_toks: u32 = @intCast(req.out_tokens.items.len);
             const cached_t = req.cached_tokens;
@@ -1004,10 +1207,13 @@ pub const Server = struct {
 
             var reasoning_out: std.ArrayList(u8) = .empty;
             var content_out: std.ArrayList(u8) = .empty;
+            var tool_calls_out: std.ArrayList(ParsedToolCall) = .empty;
             var eff_fin = fin;
             for (toks_copy) |tid| {
-                if (splitter.pushToken(self.tok, tid)) |em| {
-                    if (em.kind == .reasoning) {
+                if (try splitter.pushToken(alloc, self.tok, tid, req.id, tool_calls_out.items.len)) |em| {
+                    if (em.kind == .tool_call) {
+                        if (em.tool_call) |tc| try tool_calls_out.append(alloc, tc);
+                    } else if (em.kind == .reasoning) {
                         try reasoning_out.appendSlice(alloc, em.slice());
                     } else {
                         try content_out.appendSlice(alloc, em.slice());
@@ -1024,10 +1230,11 @@ pub const Server = struct {
             if (splitter.flushPending()) |em| {
                 if (em.kind == .reasoning) {
                     try reasoning_out.appendSlice(alloc, em.slice());
-                } else {
+                } else if (em.kind == .content) {
                     try content_out.appendSlice(alloc, em.slice());
                 }
             }
+            if (tool_calls_out.items.len > 0 and eff_fin != .length) eff_fin = .tool_calls;
 
             var out: std.ArrayList(u8) = .empty;
             if (is_chat) {
@@ -1037,10 +1244,28 @@ pub const Server = struct {
                 try out.appendSlice(alloc, try std.fmt.bufPrint(&b0, ",\"object\":\"chat.completion\",\"created\":{d},\"model\":", .{created}));
                 try appendJsonString(alloc, &out, req.model_name);
                 try out.appendSlice(alloc, ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
-                try appendJsonString(alloc, &out, content_out.items);
+                if (tool_calls_out.items.len > 0 and content_out.items.len == 0) {
+                    try out.appendSlice(alloc, "null");
+                } else {
+                    try appendJsonString(alloc, &out, content_out.items);
+                }
                 if (reasoning_out.items.len > 0) {
                     try out.appendSlice(alloc, ",\"reasoning_content\":");
                     try appendJsonString(alloc, &out, reasoning_out.items);
+                }
+                if (tool_calls_out.items.len > 0) {
+                    try out.appendSlice(alloc, ",\"tool_calls\":[");
+                    for (tool_calls_out.items, 0..) |tc, ti| {
+                        if (ti > 0) try out.append(alloc, ',');
+                        try out.appendSlice(alloc, "{\"id\":");
+                        try appendJsonString(alloc, &out, tc.id);
+                        try out.appendSlice(alloc, ",\"type\":\"function\",\"function\":{\"name\":");
+                        try appendJsonString(alloc, &out, tc.name);
+                        try out.appendSlice(alloc, ",\"arguments\":");
+                        try appendJsonString(alloc, &out, tc.arguments_json);
+                        try out.appendSlice(alloc, "}}");
+                    }
+                    try out.append(alloc, ']');
                 }
                 var b1: [384]u8 = undefined;
                 const dec_tps = if (c_toks > 1 and dec_ms > 0.001) @as(f64, @floatFromInt(c_toks - 1)) / (dec_ms / 1000.0) else 0.0;
@@ -1094,6 +1319,33 @@ fn formatSseDelta(
         try appendJsonString(alloc, out, text);
         try out.appendSlice(alloc, ",\"finish_reason\":null}]}\n\n");
     }
+}
+
+fn formatSseToolCall(
+    alloc: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    req_id: []const u8,
+    created: i64,
+    model_name: []const u8,
+    include_role: bool,
+    tc_idx: usize,
+    tc: ParsedToolCall,
+) !void {
+    try out.appendSlice(alloc, "data: {\"id\":");
+    try appendJsonString(alloc, out, req_id);
+    var b0: [128]u8 = undefined;
+    try out.appendSlice(alloc, try std.fmt.bufPrint(&b0, ",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":", .{created}));
+    try appendJsonString(alloc, out, model_name);
+    try out.appendSlice(alloc, ",\"choices\":[{\"index\":0,\"delta\":{");
+    if (include_role) try out.appendSlice(alloc, "\"role\":\"assistant\",");
+    var b1: [64]u8 = undefined;
+    try out.appendSlice(alloc, try std.fmt.bufPrint(&b1, "\"tool_calls\":[{{\"index\":{d},\"id\":", .{tc_idx}));
+    try appendJsonString(alloc, out, tc.id);
+    try out.appendSlice(alloc, ",\"type\":\"function\",\"function\":{\"name\":");
+    try appendJsonString(alloc, out, tc.name);
+    try out.appendSlice(alloc, ",\"arguments\":");
+    try appendJsonString(alloc, out, tc.arguments_json);
+    try out.appendSlice(alloc, "}}]},\"finish_reason\":null}]}\n\n");
 }
 
 fn formatSseFinal(
@@ -1252,4 +1504,26 @@ test "StreamSplitter UTF-8 buffering and JSON escaping" {
     // IPv4 parsing
     try std.testing.expectEqual(std.mem.nativeToBig(u32, 0x7F000001), try parseIpv4("127.0.0.1"));
     try std.testing.expectEqual(std.mem.nativeToBig(u32, 0x00000000), try parseIpv4("0.0.0.0"));
+
+    // Qwen4 XML tool_call parsing (`encoding_qwen4.py` parity)
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const raw_tc =
+        \\<function=bash>
+        \\<parameter=command>
+        \\ls -la /tmp
+        \\</parameter>
+        \\<parameter=timeout>
+        \\30
+        \\</parameter>
+        \\<parameter=nested>
+        \\{"a":1,"b":true}
+        \\</parameter>
+        \\</function>
+    ;
+    const tc = (try parseQwenToolCall(a, raw_tc, 7, 0)).?;
+    try std.testing.expectEqualStrings("call_7_0", tc.id);
+    try std.testing.expectEqualStrings("bash", tc.name);
+    try std.testing.expectEqualStrings("{\"command\":\"ls -la /tmp\",\"timeout\":30,\"nested\":{\"a\":1,\"b\":true}}", tc.arguments_json);
 }

@@ -39,10 +39,17 @@ pub const ReasoningEffort = enum {
     }
 };
 
+pub const ToolCall = struct {
+    id: []const u8 = "",
+    name: []const u8,
+    arguments_json: []const u8,
+};
+
 pub const ChatMessage = struct {
     role: []const u8,
     content: []const u8,
     reasoning_content: ?[]const u8 = null,
+    tool_calls: []const ToolCall = &.{},
 };
 
 const CharClass = enum(u3) {
@@ -599,8 +606,9 @@ pub const Tokenizer = struct {
     }
 
     /// Official Qwen4 chat protocol encoder (`encoding_qwen4.py` parity):
-    /// - Prepends `<|im_start|>system\nReasoning effort is set to {effort}.<|im_end|>\n`
-    /// - Encodes message bodies with `allow_special = false` (anti-injection)
+    /// - Prepends `<|im_start|>system\nReasoning effort is set to {effort}.` (+ optional `# Tools` block) `<|im_end|>\n`
+    /// - Encodes message bodies & tool schemas with `allow_special = false` (anti-injection)
+    /// - Renders historical `assistant.tool_calls` as `<tool_call>\n<function=...>...</function>\n</tool_call>`
     /// - Appends `<|im_start|>assistant\n<think>` (or `<think></think>` when `effort == .off`)
     pub fn encodeChat(
         self: *const Tokenizer,
@@ -609,12 +617,49 @@ pub const Tokenizer = struct {
         effort: ReasoningEffort,
         add_generation_prompt: bool,
     ) ![]u32 {
+        return self.encodeChatWithTools(allocator, messages, &.{}, effort, add_generation_prompt);
+    }
+
+    pub fn encodeChatWithTools(
+        self: *const Tokenizer,
+        allocator: Allocator,
+        messages: []const ChatMessage,
+        tools_json: []const []const u8,
+        effort: ReasoningEffort,
+        add_generation_prompt: bool,
+    ) ![]u32 {
         var out: std.ArrayList(u32) = .empty;
         errdefer out.deinit(allocator);
 
-        // Leading reasoning effort system turn
+        // Leading reasoning effort (+ optional tools) system turn
         try self.appendEncodedSegment(allocator, "<|im_start|>system\n", true, &out);
         try self.appendEncodedSegment(allocator, effort.systemInstruction(), false, &out);
+        if (tools_json.len > 0) {
+            try self.appendEncodedSegment(
+                allocator,
+                "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n" ++
+                    "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+                true,
+                &out,
+            );
+            for (tools_json) |tj| {
+                try self.appendEncodedSegment(allocator, tj, false, &out);
+                try self.appendEncodedSegment(allocator, "\n", true, &out);
+            }
+            try self.appendEncodedSegment(
+                allocator,
+                "</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n",
+                true,
+                &out,
+            );
+            try self.appendEncodedSegment(
+                allocator,
+                "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n",
+                false,
+                &out,
+            );
+            try self.appendEncodedSegment(allocator, "</tool_call>", true, &out);
+        }
         try self.appendEncodedSegment(allocator, "<|im_end|>\n", true, &out);
 
         for (messages) |m| {
@@ -641,6 +686,13 @@ pub const Tokenizer = struct {
                 try self.appendEncodedSegment(allocator, "</think>", true, &out);
                 const trimmed = std.mem.trim(u8, m.content, " \t\r\n");
                 try self.appendEncodedSegment(allocator, trimmed, false, &out);
+                for (m.tool_calls) |tc| {
+                    try self.appendEncodedSegment(allocator, "<tool_call>\n", true, &out);
+                    const body = try formatQwenToolCallBody(allocator, tc.name, tc.arguments_json);
+                    defer allocator.free(body);
+                    try self.appendEncodedSegment(allocator, body, false, &out);
+                    try self.appendEncodedSegment(allocator, "</tool_call>", true, &out);
+                }
                 try self.appendEncodedSegment(allocator, "<|im_end|>", true, &out);
                 try self.appendEncodedSegment(allocator, "\n", true, &out);
             }
@@ -655,6 +707,39 @@ pub const Tokenizer = struct {
         }
 
         return out.toOwnedSlice(allocator);
+    }
+
+    fn formatQwenToolCallBody(allocator: Allocator, name: []const u8, arguments_json: []const u8) ![]u8 {
+        var body: std.ArrayList(u8) = .empty;
+        errdefer body.deinit(allocator);
+        try body.appendSlice(allocator, "<function=");
+        try body.appendSlice(allocator, name);
+        try body.appendSlice(allocator, ">\n");
+
+        const trimmed = std.mem.trim(u8, arguments_json, " \t\r\n");
+        if (trimmed.len > 0) {
+            if (std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{})) |parsed| {
+                defer parsed.deinit();
+                if (parsed.value == .object) {
+                    var it = parsed.value.object.iterator();
+                    while (it.next()) |kv| {
+                        try body.appendSlice(allocator, "<parameter=");
+                        try body.appendSlice(allocator, kv.key_ptr.*);
+                        try body.appendSlice(allocator, ">\n");
+                        if (kv.value_ptr.* == .string) {
+                            try body.appendSlice(allocator, kv.value_ptr.*.string);
+                        } else {
+                            const ser = try std.json.Stringify.valueAlloc(allocator, kv.value_ptr.*, .{});
+                            defer allocator.free(ser);
+                            try body.appendSlice(allocator, ser);
+                        }
+                        try body.appendSlice(allocator, "\n</parameter>\n");
+                    }
+                }
+            } else |_| {}
+        }
+        try body.appendSlice(allocator, "</function>\n");
+        return body.toOwnedSlice(allocator);
     }
 
     pub fn formatChatPrompt(allocator: Allocator, messages: []const ChatMessage, add_generation_prompt: bool) ![]u8 {

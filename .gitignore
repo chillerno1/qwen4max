@@ -1,0 +1,7 @@
+.zig-cache/
+zig-out/
+*.metallib
+*.air
+*.weights
+.DS_Store
+tests/golden_*.json

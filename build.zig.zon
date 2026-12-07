@@ -1,0 +1,12 @@
+.{
+    .name = .qwen4max,
+    .version = "0.1.0",
+    .fingerprint = 0x4f52636a7a5e41af,
+    .minimum_zig_version = "0.17.0",
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "shaders",
+    },
+}

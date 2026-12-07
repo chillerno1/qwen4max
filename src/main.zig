@@ -235,4 +235,5 @@ test {
     _ = ple;
     _ = scheduler;
     _ = tokenizer;
+    _ = @import("kernel_tests.zig");
 }

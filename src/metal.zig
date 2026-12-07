@@ -15,11 +15,174 @@ pub const Q4GemmProbeParams = extern struct {
     flags: u32 = 0,
 };
 
+pub const Q4EmbedParams = extern struct {
+    n_tokens: u32,
+    hidden_size: u32,
+    hc_count: u32,
+    mode: u32,
+};
+
 pub const Q4RmsNormParams = extern struct {
     rows: u32,
     dim: u32,
     group_size: u32,
     eps: f32,
+};
+
+pub const Q4QmmParams = extern struct {
+    M: u32,
+    N: u32,
+    K: u32,
+    mode: u32,
+    group_size: u32,
+    flags: u32 = 0,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+};
+
+pub const Q4HcDownActParams = extern struct {
+    rows: u32,
+    lowrank: u32,
+    hc_count: u32,
+    use_combine: u32,
+};
+
+pub const Q4HcCombineParams = extern struct {
+    rows: u32,
+    hidden_size: u32,
+    hc_count: u32,
+    _pad0: u32 = 0,
+};
+
+pub const Q4HcInjectParams = extern struct {
+    rows: u32,
+    hidden_size: u32,
+    hc_count: u32,
+    _pad0: u32 = 0,
+};
+
+pub const Q4PleGateParams = extern struct {
+    rows: u32,
+    hidden_size: u32,
+    hc_count: u32,
+    inv_sqrt_d: f32,
+};
+
+pub const Q4PleConvParams = extern struct {
+    n_tokens: u32,
+    channels: u32,
+    kernel_size: u32,
+    dilation: u32,
+    state_len: u32,
+    single_slot_id: u32,
+    is_batched_slots: u32,
+    _pad0: u32 = 0,
+};
+
+pub const Q4GdnConvParams = extern struct {
+    n_tokens: u32,
+    channels: u32,
+    kernel_size: u32,
+    state_len: u32,
+    single_slot_id: u32,
+    is_batched_slots: u32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+};
+
+pub const Q4GdnStepParams = extern struct {
+    n_tokens: u32,
+    n_k: u32,
+    n_v: u32,
+    dk: u32,
+    dv: u32,
+    single_slot_id: u32,
+    is_batched_slots: u32,
+    q_inv_scale: f32,
+};
+
+pub const Q4GdnNormGateParams = extern struct {
+    rows: u32,
+    n_v: u32,
+    dv: u32,
+    eps: f32,
+};
+
+pub const Q4QsaPrepParams = extern struct {
+    n_tokens: u32,
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    rotary_dim: u32,
+    kv_block_tokens: u32,
+    max_blocks_per_seq: u32,
+    rope_theta: f32,
+    eps: f32,
+    kv_mode: u32 = 0,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+};
+
+pub const Q4QsaIdxParams = extern struct {
+    n_tokens: u32,
+    n_heads: u32,
+    head_dim: u32,
+    rotary_dim: u32,
+    compress_ratio: u32,
+    block_topk: u32,
+    max_seq_len: u32,
+    rope_theta: f32,
+    eps: f32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+    _pad2: u32 = 0,
+};
+
+pub const Q4QsaAttnParams = extern struct {
+    n_tokens: u32,
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    kv_block_tokens: u32,
+    max_blocks_per_seq: u32,
+    compress_ratio: u32,
+    max_sel_blocks: u32,
+    token_budget: u32,
+    scale: f32,
+    kv_mode: u32 = 0,
+    flags: u32 = 0,
+};
+
+pub const Q4MoeRouteParams = extern struct {
+    rows: u32,
+    hidden_size: u32,
+    n_experts: u32,
+    top_k: u32,
+};
+
+pub const Q4MoeParams = extern struct {
+    rows: u32,
+    hidden_size: u32,
+    inter_size: u32,
+    n_experts: u32,
+    top_k: u32,
+    mode: u32,
+    group_size: u32,
+    flags: u32 = 0,
+};
+
+pub const Q4SharedGateAddParams = extern struct {
+    rows: u32,
+    hidden_size: u32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+};
+
+pub const Q4ArgmaxParams = extern struct {
+    rows: u32,
+    vocab_size: u32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
 };
 
 pub extern "c" fn q4_metal_init(metallib_path: [*:0]const u8) ?*Q4MetalCtx;

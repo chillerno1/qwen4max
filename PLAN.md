@@ -4,13 +4,31 @@ Goal: Replicate and surpass Ultima Forge's `Qwen4-35B-A3B` performance and accur
 
 ---
 
-## Milestone 0 — Scaffold & Hardware Foundation (Current)
+## Milestone 0 — Scaffold & Hardware Foundation (Complete)
 - [x] Initialize `qwen4max` (`build.zig` Metal 4.0 + stripped release builds, `THEORY.md`, `PLAN.md`, `README.md`).
 - [x] Core runtime modules: `metal_bridge.{h,m}`, `kernel_abi.h`, `specs.zig` (exact `Qwen4-35B-A3B` + `DFlash2` constants), `safetensors.zig`.
-- [x] **Host-PLE hash engine** (`src/ple.zig`): exact SplitMix64 prime-mod 2/3-gram hashing + 128-shard mapper verified by unit tests.
+- [x] **Host-PLE hash engine & real-shard verifier** (`src/ple.zig`): exact SplitMix64 prime-mod 2/3-gram hashing + 128-shard `HostPleTable` verified **bit-for-bit against MLX** on the real `11.92 GiB` PLE shards (`0` GPU VRAM).
+- [x] **Official Qwen4 Tokenizer + Chat Encoder** (`src/tokenizer.zig`): pure-Zig Tiktoken (`248,320` vocab) + anti-injection `encodeChat` (`encoding_qwen4.py` parity) verified bit-for-bit.
 - [x] **Continuous-batching scheduler** (`src/scheduler.zig`): `C = 1..256` active slot table, paged QSA KV block allocator, GDN state slot allocator.
 - [x] Starter Metal 4.0 NAX shader library (`shaders/qwen4max.metal`) + `bench-hw` & `inspect` CLI commands.
-- [ ] Complete download of Milestone 1 checkpoints (`mlx-community/Qwen4-35B-A3B-oQ4e-mtp` + `RadixArk/Qwen4-35B-A3B-Dflash2`).
+- [ ] Complete download of Milestone 1 checkpoints (`mlx-community/Qwen4-35B-A3B-oQ4e-mtp`; `RadixArk/Qwen4-35B-A3B-Dflash2` complete).
+
+## `inkmax-v6` Proven Optimizations to Port into `qwen4max`
+
+Porting directly from `inkmax-v6` (`53cea30`, `e8e211e`, `5ba4369`, `8144f57`, which lifted `inkmax` to `94.0 tok/s` plain decode `+19.2%`, `149.0 tok/s` direct C DSpark `+19.1%`, `124.3 tok/s` prose DSpark `+29.5%`, and `5,379.7 tok/s` 4K prefill):
+
+1. **Slot-Parallel Decode `MoE W2` + Pre-Built Distinct-Expert Map (`moe_decode_map` + `moe_w2_slot`):**
+   - Build a compact `(expert, count, slots[])` map once per layer for `M = 2..8` (small batches & speculative verify) instead of rediscovering shared experts per output tile, and parallelize `W2` across all `top_k = 8` slots into `moe_slot_out` followed by deterministic ordered slot summation (`-26%` `Rows=8` CB, `2.16×` faster `Rows=1` `MoE W2` in `inkmax-v6`).
+2. **Hoisted Row-Major `xsum` Sidecar for Exact-Factored Quantized NAX GEMMs (`q4_xsum`):**
+   - Precompute FP32 group activation sums `[row, K/gs]` once per input tensor instead of recomputing them across every `N`-tile inside `q4_qmm_nax` (`hc_up`, `in_proj_qkv`, `q_proj`, `lm_head` `N=248,320`), cutting quantized NAX GEMM latency by ~12–15%.
+3. **Occupancy-Aware Mixed `BM = 32/64` Double-Buffered NAX MoE Tiles (`q4_moe_build_tiles`):**
+   - Emit `BM=64` tiles for heavy expert buckets (`>= 33` tokens) and `BM=32` tiles for tails, paired with double-buffered `Ws[2]` threadgroup staging to minimize zero-padding waste on skewed routing (~`70 TFLOP/s` sustained MoE in `inkmax-v6`).
+4. **Two-Level Parallel LM-Head Argmax:**
+   - Replace single-threadgroup serial scan over `V = 248,320` with a two-level parallel argmax (full-GPU tile pass + tiny final reduction with deterministic lowest-token-ID tie breaking — `1.74×` faster LM-head stage in `inkmax-v6`).
+5. **Single-Dispatch Deferred Speculative Rollback + GPU-Timed `DepthController` (Milestone 3):**
+   - Snapshot rolling GDN/PLE state windows during speculative verification, collapse multi-layer rollback dispatches + extra CB sync into **1 batched deferred dispatch** folded into the next forward CB, and adapt draft depth dynamically from live Metal `GPUEndTime - GPUStartTime` timings and conditional per-position prefix survival.
+6. **Zero-Redundancy `Q4`/`Q8` KV Prefill Staging:**
+   - When compressed `Q8`/`Q4` paged QSA KV is enabled for long context / `C=256`, unpack quantized K/V spans once per layer into a small reusable BF16 staging buffer instead of dequantizing `8×` redundantly across Qwen4's `8:1` GQA query heads.
 
 ## Milestone 1 — `oQ4e` Core Engine + Host-PLE + Continuous Batching (`C = 1..256`)
 1. **Weight Loader & Zero-Copy Cache (`src/weights.zig`):**
@@ -22,7 +40,7 @@ Goal: Replicate and surpass Ultima Forge's `Qwen4-35B-A3B` performance and accur
 2. **Core Forward Kernels (Batched `M = 1..N` from Day 1):**
    - **Host-PLE CPU gather + GPU `PLELayer`:** Overlap CPU `16×128` row gather & Q4 dequant (`4 KiB/tok`) with Layer 0; GPU dilated `conv1d (k=4, d=3)`, grouped RMSNorm, sigmoid-sqrt gate, and `key_proj`/`value_proj`.
    - **Fused 4-Stream `GatedResidual` (HC):** Group-RMSNorm (`group_size=2048`), fused `input_mix_weight_down` (`[260, 8192]` combining `lowrank=256` + `inject=4`), SiLU/sigmoid mix, and stream injection.
-   - **Gated DeltaNet (`30` layers):** `conv1d (k=4)` per-slot ring state, `in_proj_{qkv,z,a,b}`, L2-normalized Q/K, **strict FP32 recurrent state update** (`32 × 128 × 128`), `RMSNormGated(SiLU)`, and `out_proj`.
+   - **Gated DeltaNet (`30` layers):** `conv1d (k=4)` per-slot ring state, `in_proj_{qkv,z,a,b}`, L2-normalized Q/K, **strict FP32 recurrent state update** (`32 × 128 × 128`), `RMSNormGated(sigmoid)`, and `out_proj`.
    - **Qwen Sparse Attention (`10` layers):** Paged KV append (`BF16`/`Q8`/`Q4`), `4:1` compressed indexer key cache, `4Q/1KV` MQA block scorer + top-512 block selector (`≤2,048` tokens), partial RoPE (`0.25`), sigmoid output gate, and GQA `8:1` (`16Q/2KV`) Split-K decode attention.
    - **Batched MoE (`256` experts, `top-8` + shared):** Router softmax/top-8, token-to-expert sorting across active batch slots, and decode/batched `W13`/`W2` kernels.
 3. **Verification Gate 1 (Math Parity):**

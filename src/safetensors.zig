@@ -246,6 +246,14 @@ pub const SafetensorSet = struct {
         file_path: []const u8,
         skip_vision: bool,
     ) !SafetensorSet {
+        return openFiles(backing_allocator, &.{file_path}, skip_vision);
+    }
+
+    pub fn openFiles(
+        backing_allocator: std.mem.Allocator,
+        file_paths: []const []const u8,
+        skip_vision: bool,
+    ) !SafetensorSet {
         var self = SafetensorSet{
             .arena = std.heap.ArenaAllocator.init(backing_allocator),
             .shards = &.{},
@@ -255,21 +263,25 @@ pub const SafetensorSet = struct {
         errdefer self.deinit();
 
         const alloc = self.arena.allocator();
-        const shards = try alloc.alloc(ShardFile, 1);
-        const owned_z = try alloc.allocSentinel(u8, file_path.len, 0);
-        @memcpy(owned_z, file_path);
-        shards[0] = .{
-            .path = owned_z,
-            .fd = -1,
-            .file_size = 0,
-            .mtime_sec = 0,
-            .mtime_nsec = 0,
-            .header_len = 0,
-            .data_base = 0,
-        };
+        const shards = try alloc.alloc(ShardFile, file_paths.len);
+        for (file_paths, 0..) |fp, idx| {
+            const owned_z = try alloc.allocSentinel(u8, fp.len, 0);
+            @memcpy(owned_z, fp);
+            shards[idx] = .{
+                .path = owned_z,
+                .fd = -1,
+                .file_size = 0,
+                .mtime_sec = 0,
+                .mtime_nsec = 0,
+                .header_len = 0,
+                .data_base = 0,
+            };
+        }
         self.shards = shards;
 
-        try self.openAndParseShard(backing_allocator, 0, skip_vision, null);
+        for (0..file_paths.len) |idx| {
+            try self.openAndParseShard(backing_allocator, @intCast(idx), skip_vision, null);
+        }
         return self;
     }
 

@@ -412,3 +412,51 @@ test "PleHasher matches mlx-lm qwen4_exp SplitMix64 prime-mod vectors bit-for-bi
         try std.testing.expectEqual(hasher.head_offsets[8] + rows[8], hasher.shard_row_starts[loc8.shard_idx] + loc8.local_row);
     }
 }
+
+extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
+
+test "HostPleTable matches MLX Q4 gs=32 dequantize bit-for-bit on real 11.9 GiB shards" {
+    const allocator = std.testing.allocator;
+    const home_z = getenv("HOME") orelse return;
+    var dir_buf: [4096]u8 = undefined;
+    const model_dir = try std.fmt.bufPrint(&dir_buf, "{s}/.omlx/models/Qwen4-35B-A3B-oQ4e-mtp", .{std.mem.span(home_z)});
+
+    var p1_buf: [4096]u8 = undefined;
+    var p2_buf: [4096]u8 = undefined;
+    var p3_buf: [4096]u8 = undefined;
+    const p1 = try safetensors.joinPathBuf(model_dir, "model-00001-of-00007.safetensors", &p1_buf);
+    const p2 = try safetensors.joinPathBuf(model_dir, "model-00002-of-00007.safetensors", &p2_buf);
+    const p3 = try safetensors.joinPathBuf(model_dir, "model-00003-of-00007.safetensors", &p3_buf);
+    if (!safetensors.fileExists(p1) or !safetensors.fileExists(p2) or !safetensors.fileExists(p3)) return;
+
+    var st = try safetensors.SafetensorSet.openFiles(allocator, &.{ p1, p2, p3 }, true);
+    defer st.deinit();
+
+    var host_ple = try HostPleTable.initFromSafetensors(allocator, &st, "language_model.model.");
+    defer host_ple.deinit();
+
+    try std.testing.expectEqual(PleTableFormat.affine_q4_gs32, host_ple.format);
+    try std.testing.expectEqual(@as(u64, 12_800_286_720), host_ple.total_host_bytes);
+
+    const ids = [_]u32{ 100, 200, Arch.eos_token_id, 300 };
+    const exp_first8 = [_][8]u16{
+        .{ 15952, 48722, 15753, 48525, 16045, 15882, 48652, 48525 },
+        .{ 48512, 48703, 48862, 48703, 15869, 15740, 15934, 48512 },
+        .{ 48714, 48808, 48714, 48714, 48775, 48646, 48714, 15880 },
+        .{ 15904, 0, 16059, 15904, 16032, 48598, 48470, 15702 },
+    };
+    const exp_last4 = [_][4]u16{
+        .{ 48812, 47616, 16043, 15752 },
+        .{ 16052, 48820, 15924, 48820 },
+        .{ 48801, 0, 15986, 16141 },
+        .{ 15910, 16037, 48544, 15104 },
+    };
+
+    var hist = PleTokenHistory{};
+    var out_bf16: [Arch.ple_embed_dim]u16 = undefined;
+    for (ids, 0..) |tok, t| {
+        host_ple.gatherTokenBf16(tok, &hist, &out_bf16);
+        try std.testing.expectEqualSlices(u16, &exp_first8[t], out_bf16[0..8]);
+        try std.testing.expectEqualSlices(u16, &exp_last4[t], out_bf16[Arch.ple_embed_dim - 4 ..]);
+    }
+}

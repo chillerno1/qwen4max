@@ -109,12 +109,13 @@ zig build -Doptimize=ReleaseFast
 QWEN4MAX_MODEL_DIR=/path/to/Qwen4-35B-A3B-oQ4e-mtp \
   zig build test -Doptimize=ReleaseFast --summary all
 
-# Start OpenAI-compatible HTTP/SSE server (64K ctx, Q8 KV, DFlash2, Prefix Cache, Tool Calling)
+# Start OpenAI-compatible HTTP/SSE server (131K ctx, Q8 KV, DFlash2 greedy+stochastic spec, Prefix Cache, Tool Calling)
 ./zig-out/bin/qwen4max serve \
   --model /path/to/Qwen4-35B-A3B-oQ4e-mtp \
   --host 0.0.0.0 --port 8081 \
-  --max-batch 8 --ctx 65536 --kv-mode q8 \
-  --spec dflash2 --prefix-cache 8
+  --max-batch 8 --ctx 131072 --kv-mode q8 \
+  --spec dflash2 --prefix-cache 16 \
+  --temperature 0.6 --top-p 0.95 --top-k 20
 
 # Single-prompt generation (plain, built-in MTP, or DFlash2)
 ./zig-out/bin/qwen4max generate \

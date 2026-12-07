@@ -7,9 +7,16 @@ const sched_mod = @import("scheduler.zig");
 const spec_mod = @import("spec.zig");
 const dflash2_mod = @import("dflash2.zig");
 const mtp_mod = @import("mtp.zig");
+const sampler_mod = @import("sampler.zig");
 
 const Arch = specs.Arch;
 pub const max_spec_verify: u32 = spec_mod.max_spec_drafts + 1; // 8
+
+pub const SpecSampleCtx = struct {
+    sampler: *sampler_mod.Sampler,
+    params: sampler_mod.SamplingParams,
+    recent_tokens: []const u32,
+};
 
 pub const EngineConfig = struct {
     max_slots: u16 = 16,
@@ -595,7 +602,11 @@ pub const Engine = struct {
         if (self.pending_dflash_ctx.len > 0 and self.pending_dflash_ctx.slot_id == slot_id) {
             self.pending_dflash_ctx.len = 0;
         }
-        if (self.mtp) |*m| m.resetPending();
+        if (self.mtp) |*m| {
+            if (m.pending_extend_len == 0 or m.pending_extend_slot == slot_id) {
+                m.resetPending();
+            }
+        }
         self.scheduler.releaseSlot(slot_id);
     }
 
@@ -1798,6 +1809,21 @@ pub const Engine = struct {
     /// Returns the greedy next token predicted from the final prompt position and total GPU ms.
     pub fn prefillSlot(self: *Engine, slot_id: u16, tokens: []const u32) !StepResult {
         if (tokens.len == 0) return error.EmptyPrompt;
+
+        // Guard: flush any active slot's deferred rollback / DFlash2 taps / MTP extend before
+        // `prefillSlot` overwrites shared staging and tap buffers!
+        if (self.pending_rollback.active) {
+            self.flushPendingSpec(self.pending_rollback.slot_id);
+        }
+        if (self.pending_dflash_ctx.len > 0) {
+            self.flushPendingSpec(self.pending_dflash_ctx.slot_id);
+        }
+        if (self.mtp) |*m| {
+            if (m.pending_extend_len > 0) {
+                self.flushPendingSpec(m.pending_extend_slot);
+            }
+        }
+
         const slot = &self.scheduler.slots[slot_id];
         const final_len: u32 = slot.seq_len + @as(u32, @intCast(tokens.len));
         const mtp_extra: u32 = if (self.mtp) |m| @intCast(@max(m.pos_offset, 0)) else 0;
@@ -1889,16 +1915,89 @@ pub const Engine = struct {
         return .{ .next_token = arg_p[0], .gpu_ms = total_ms };
     }
 
-    /// Single-slot DFlash2 speculative decode cycle (`0 <= depth <= 7`):
-    /// - CB1: `[deferred 3-dispatch rollback] + [pending DFlash2 ctx KV append] + [DFlash2 8-tok draft + Top-16 + CandidateSelector]`
-    /// - CPU: Host-PLE gather for `[anchor, draft_0..depth-1]` with per-position history snapshots
-    /// - CB2: Single-CB target verify `M = 1 + depth` with ping-pong recurrent banks + tap capture!
-    /// Writes `emitted_count = accepted + 1` tokens into `out_emitted[0..emitted_count]` (`out_emitted[emitted_count-1]` is the next anchor).
+    /// Verify `draft_toks[0..actual_depth]` against target logits (`logitsRowBf16(0..actual_depth)`):
+    /// - Greedy fast path uses GPU `argmax_buf` directly (`0` CPU scan overhead, bit-locked parity).
+    /// - Stochastic path uses exact zero-bias speculative rejection sampling (`Sampler.verifyDraftToken`).
+    fn verifyDraftProposals(
+        self: *const Engine,
+        draft_toks: []const u32,
+        actual_depth: u32,
+        sample_ctx: ?SpecSampleCtx,
+        out_emitted: *[max_spec_verify]u32,
+    ) u32 {
+        const use_sample = if (sample_ctx) |sc| !sampler_mod.Sampler.isGreedy(sc.params) else false;
+        if (!use_sample) {
+            const arg_p: [*]const u32 = @ptrCast(@alignCast(metal.q4_metal_buf_ptr(self.argmax_buf).?));
+            var accepted: u32 = 0;
+            while (accepted < actual_depth and arg_p[accepted] == draft_toks[accepted]) : (accepted += 1) {
+                out_emitted[accepted] = draft_toks[accepted];
+            }
+            out_emitted[accepted] = arg_p[accepted];
+            return accepted;
+        }
+
+        const sc = sample_ctx.?;
+        var recent_buf: [64 + max_spec_verify]u32 = undefined;
+        const init_len = @min(sc.recent_tokens.len, 64);
+        const init_start = sc.recent_tokens.len - init_len;
+        @memcpy(recent_buf[0..init_len], sc.recent_tokens[init_start..]);
+        var rec_len: usize = init_len;
+
+        var accepted: u32 = 0;
+        var rejected_tok: ?u32 = null;
+        while (accepted < actual_depth) : (accepted += 1) {
+            const win_start = if (rec_len > 64) rec_len - 64 else 0;
+            const vr = sc.sampler.verifyDraftToken(
+                self.logitsRowBf16(accepted),
+                sc.params,
+                recent_buf[win_start..rec_len],
+                draft_toks[accepted],
+            );
+            if (vr.accepted) {
+                out_emitted[accepted] = draft_toks[accepted];
+                recent_buf[rec_len] = draft_toks[accepted];
+                rec_len += 1;
+            } else {
+                rejected_tok = vr.token;
+                break;
+            }
+        }
+        if (rejected_tok) |rt| {
+            out_emitted[accepted] = rt;
+        } else {
+            const win_start = if (rec_len > 64) rec_len - 64 else 0;
+            out_emitted[accepted] = sc.sampler.sample(
+                self.logitsRowBf16(accepted),
+                sc.params,
+                recent_buf[win_start..rec_len],
+            );
+        }
+        return accepted;
+    }
+
+    /// Single-slot DFlash2 speculative decode cycle (`0 <= depth <= 7`, greedy fast path).
     pub fn decodeSpecDFlash2Step(
         self: *Engine,
         slot_id: u16,
         anchor_token: u32,
         depth: u32,
+        out_emitted: *[max_spec_verify]u32,
+    ) !SpecStepResult {
+        return self.decodeSpecDFlash2StepEx(slot_id, anchor_token, depth, null, out_emitted);
+    }
+
+    /// Single-slot DFlash2 speculative decode cycle (`0 <= depth <= 7`), supporting both greedy GPU argmax
+    /// (`sample_ctx == null`) and exact zero-bias stochastic speculative sampling (`sample_ctx != null`).
+    /// - CB1: `[deferred 3-dispatch rollback] + [pending DFlash2 ctx KV append] + [DFlash2 8-tok draft + Top-16 + CandidateSelector]`
+    /// - CPU: Host-PLE gather for `[anchor, draft_0..depth-1]` with per-position history snapshots
+    /// - CB2: Single-CB target verify `M = 1 + depth` with ping-pong recurrent banks + tap capture!
+    /// Writes `emitted_count = accepted + 1` tokens into `out_emitted[0..emitted_count]` (`out_emitted[emitted_count-1]` is the next anchor).
+    pub fn decodeSpecDFlash2StepEx(
+        self: *Engine,
+        slot_id: u16,
+        anchor_token: u32,
+        depth: u32,
+        sample_ctx: ?SpecSampleCtx,
         out_emitted: *[max_spec_verify]u32,
     ) !SpecStepResult {
         const df = &(self.dflash2 orelse return error.DFlash2NotAttached);
@@ -1935,8 +2034,17 @@ pub const Engine = struct {
             });
             const v_ms = metal.q4_metal_commit_wait(self.ctx);
 
-            const arg_p: [*]const u32 = @ptrCast(@alignCast(metal.q4_metal_buf_ptr(self.argmax_buf).?));
-            out_emitted[0] = arg_p[0];
+            if (sample_ctx) |sc| {
+                if (!sampler_mod.Sampler.isGreedy(sc.params)) {
+                    out_emitted[0] = sc.sampler.sample(self.logitsRowBf16(0), sc.params, sc.recent_tokens);
+                } else {
+                    const arg_p: [*]const u32 = @ptrCast(@alignCast(metal.q4_metal_buf_ptr(self.argmax_buf).?));
+                    out_emitted[0] = arg_p[0];
+                }
+            } else {
+                const arg_p: [*]const u32 = @ptrCast(@alignCast(metal.q4_metal_buf_ptr(self.argmax_buf).?));
+                out_emitted[0] = arg_p[0];
+            }
             slot.seq_len += 1;
             slot.generated_tokens += 1;
             self.pending_dflash_ctx = .{ .slot_id = slot_id, .start_pos = base_pos, .len = 1 };
@@ -1992,14 +2100,8 @@ pub const Engine = struct {
         });
         const verify_ms = metal.q4_metal_commit_wait(self.ctx);
 
-        // Exact greedy speculative acceptance verification
-        const arg_p: [*]const u32 = @ptrCast(@alignCast(metal.q4_metal_buf_ptr(self.argmax_buf).?));
-        var accepted: u32 = 0;
-        while (accepted < actual_depth and arg_p[accepted] == draft_toks[accepted]) : (accepted += 1) {
-            out_emitted[accepted] = draft_toks[accepted];
-        }
-        // Always emit the bonus / correction token at `argmax[accepted]`!
-        out_emitted[accepted] = arg_p[accepted];
+        // Exact greedy OR stochastic speculative acceptance verification
+        const accepted = self.verifyDraftProposals(&draft_toks, actual_depth, sample_ctx, out_emitted);
         const commit_len: u32 = accepted + 1;
 
         slot.ple_history = ple_hist_after[commit_len - 1];
@@ -2035,15 +2137,28 @@ pub const Engine = struct {
         };
     }
 
-    /// Single-slot built-in MTP speculative decode cycle (`0 <= depth <= 7`):
-    /// - CB1: `[deferred 3-dispatch rollback] + [pending MTP KV extend on committed target hidden states -> draft_0] + [autoregressive MTP steps 1..depth-1 in ONE CB!]`
-    /// - CPU: Host-PLE gather for `[anchor, draft_0..depth-1]` with per-position history snapshots
-    /// - CB2: Single-CB target verify `M = 1 + depth` with ping-pong recurrent banks + 4-stream `mtp_hc_hidden` capture!
+    /// Single-slot built-in MTP speculative decode cycle (`0 <= depth <= 7`, greedy fast path).
     pub fn decodeSpecMtpStep(
         self: *Engine,
         slot_id: u16,
         anchor_token: u32,
         depth: u32,
+        out_emitted: *[max_spec_verify]u32,
+    ) !SpecStepResult {
+        return self.decodeSpecMtpStepEx(slot_id, anchor_token, depth, null, out_emitted);
+    }
+
+    /// Single-slot built-in MTP speculative decode cycle (`0 <= depth <= 7`), supporting both greedy GPU argmax
+    /// (`sample_ctx == null`) and exact zero-bias stochastic speculative sampling (`sample_ctx != null`).
+    /// - CB1: `[deferred 3-dispatch rollback] + [pending MTP KV extend on committed target hidden states -> draft_0] + [autoregressive MTP steps 1..depth-1 in ONE CB!]`
+    /// - CPU: Host-PLE gather for `[anchor, draft_0..depth-1]` with per-position history snapshots
+    /// - CB2: Single-CB target verify `M = 1 + depth` with ping-pong recurrent banks + 4-stream `mtp_hc_hidden` capture!
+    pub fn decodeSpecMtpStepEx(
+        self: *Engine,
+        slot_id: u16,
+        anchor_token: u32,
+        depth: u32,
+        sample_ctx: ?SpecSampleCtx,
         out_emitted: *[max_spec_verify]u32,
     ) !SpecStepResult {
         const m = &(self.mtp orelse return error.MtpNotAttached);
@@ -2109,14 +2224,20 @@ pub const Engine = struct {
             });
             const v_ms = metal.q4_metal_commit_wait(self.ctx);
 
-            const arg_p: [*]const u32 = @ptrCast(@alignCast(metal.q4_metal_buf_ptr(self.argmax_buf).?));
-            out_emitted[0] = arg_p[0];
+            const tok0: u32 = if (sample_ctx) |sc|
+                if (!sampler_mod.Sampler.isGreedy(sc.params))
+                    sc.sampler.sample(self.logitsRowBf16(0), sc.params, sc.recent_tokens)
+                else
+                    @as([*]const u32, @ptrCast(@alignCast(metal.q4_metal_buf_ptr(self.argmax_buf).?)))[0]
+            else
+                @as([*]const u32, @ptrCast(@alignCast(metal.q4_metal_buf_ptr(self.argmax_buf).?)))[0];
+            out_emitted[0] = tok0;
             slot.seq_len += 1;
             slot.generated_tokens += 1;
             m.pending_extend_len = 1;
             m.pending_extend_pos = base_pos;
             m.pending_extend_slot = slot_id;
-            m.pending_extend_toks[0] = arg_p[0];
+            m.pending_extend_toks[0] = tok0;
             return .{
                 .emitted_count = 1,
                 .accepted = 0,
@@ -2222,13 +2343,8 @@ pub const Engine = struct {
         });
         const verify_ms = metal.q4_metal_commit_wait(self.ctx);
 
-        // Exact greedy speculative acceptance verification
-        const arg_p: [*]const u32 = @ptrCast(@alignCast(metal.q4_metal_buf_ptr(self.argmax_buf).?));
-        var accepted: u32 = 0;
-        while (accepted < actual_depth and arg_p[accepted] == draft_toks[accepted]) : (accepted += 1) {
-            out_emitted[accepted] = draft_toks[accepted];
-        }
-        out_emitted[accepted] = arg_p[accepted];
+        // Exact greedy OR stochastic speculative acceptance verification
+        const accepted = self.verifyDraftProposals(&draft_toks, actual_depth, sample_ctx, out_emitted);
         const commit_len: u32 = accepted + 1;
 
         slot.ple_history = ple_hist_after[commit_len - 1];
@@ -2293,7 +2409,7 @@ pub const Engine = struct {
         }
     }
 
-    /// Flush deferred speculative rollback, pending DFlash2 context KV append, and bank-1 -> bank-0 state.
+    /// Flush deferred speculative rollback, pending DFlash2 context KV append, pending MTP extend, and bank-1 -> bank-0 state.
     pub fn flushPendingSpec(self: *Engine, slot_id: u16) void {
         self.ensureSlotOnBank0(slot_id);
         if (self.pending_dflash_ctx.len > 0 and self.pending_dflash_ctx.slot_id == slot_id) {
@@ -2301,6 +2417,38 @@ pub const Engine = struct {
             metal.q4_metal_begin(self.ctx, 0);
             self.encodePendingDflashCtx();
             _ = metal.q4_metal_commit_wait(self.ctx);
+        }
+        if (self.mtp) |*m| {
+            if (m.pending_extend_len > 0 and m.pending_extend_slot == slot_id) {
+                const pos_off_u: u32 = @intCast(@max(m.pos_offset, 0));
+                const pe_len = m.pending_extend_len;
+                const pe_pos = m.pending_extend_pos;
+                const dp: [*]u32 = @ptrCast(@alignCast(metal.q4_metal_buf_ptr(m.draft_toks_buf).?));
+                const ssp: [*]u32 = @ptrCast(@alignCast(metal.q4_metal_buf_ptr(m.step_slot_buf).?));
+                const spp: [*]u32 = @ptrCast(@alignCast(metal.q4_metal_buf_ptr(m.step_pos_buf).?));
+                for (0..pe_len) |i| {
+                    dp[i] = m.pending_extend_toks[i];
+                    ssp[i] = m.pending_extend_slot;
+                    spp[i] = pe_pos + @as(u32, @intCast(i)) + pos_off_u;
+                }
+                metal.q4_metal_begin(self.ctx, 0);
+                self.encodeMtpForward(
+                    m.draft_toks_buf,
+                    0,
+                    self.mtp_hc_hidden_buf.?,
+                    0,
+                    m.step_slot_buf,
+                    0,
+                    m.step_pos_buf,
+                    0,
+                    pe_len,
+                    pe_pos + pe_len - 1 + pos_off_u,
+                    null,
+                );
+                _ = metal.q4_metal_commit_wait(self.ctx);
+                m.pending_extend_len = 0;
+                m.has_first_draft = false;
+            }
         }
     }
 
@@ -2365,7 +2513,7 @@ pub const Engine = struct {
         }
 
         if (C > 1) {
-            for (active_slots) |sid| self.ensureSlotOnBank0(sid);
+            for (active_slots) |sid| self.flushPendingSpec(sid);
         }
 
         const tok_p: [*]u32 = @ptrCast(@alignCast(metal.q4_metal_buf_ptr(self.token_ids_buf).?));

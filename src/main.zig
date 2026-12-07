@@ -614,6 +614,10 @@ fn runServe(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     var spec_mode: spec.SpecMode = .off;
     var spec_depth: ?u32 = null;
     var prefix_entries: usize = 8;
+    var default_temperature: f32 = 0.6;
+    var default_top_p: f32 = 0.95;
+    var default_top_k: u32 = 20;
+    var default_presence_penalty: f32 = 0.0;
     var bit_locked: bool = false;
     var rebuild_cache: bool = false;
 
@@ -658,6 +662,18 @@ fn runServe(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
         } else if (std.mem.eql(u8, args[i], "--prefix-cache") and i + 1 < args.len) {
             i += 1;
             prefix_entries = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--temperature") and i + 1 < args.len) {
+            i += 1;
+            default_temperature = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, args[i], "--top-p") and i + 1 < args.len) {
+            i += 1;
+            default_top_p = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, args[i], "--top-k") and i + 1 < args.len) {
+            i += 1;
+            default_top_k = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--presence-penalty") and i + 1 < args.len) {
+            i += 1;
+            default_presence_penalty = try std.fmt.parseFloat(f32, args[i]);
         } else if (std.mem.eql(u8, args[i], "--bit-locked")) {
             bit_locked = true;
         } else if (std.mem.eql(u8, args[i], "--rebuild-cache")) {
@@ -709,6 +725,10 @@ fn runServe(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
         .spec_mode = spec_mode,
         .spec_depth = spec_depth,
         .prefix_cache_entries = prefix_entries,
+        .default_temperature = default_temperature,
+        .default_top_p = default_top_p,
+        .default_top_k = default_top_k,
+        .default_presence_penalty = default_presence_penalty,
     }, &eng, &tok);
     defer srv.deinit();
 

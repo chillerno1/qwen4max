@@ -17,6 +17,10 @@ pub const ServerConfig = struct {
     spec_mode: spec_mod.SpecMode = .off,
     spec_depth: ?u32 = null,
     prefix_cache_entries: usize = 8,
+    default_temperature: f32 = 0.6,
+    default_top_p: f32 = 0.95,
+    default_top_k: u32 = 20,
+    default_presence_penalty: f32 = 0.0,
 };
 
 pub const FinishReason = enum {
@@ -51,6 +55,20 @@ pub const ParsedToolCall = struct {
     arguments_json: []u8,
 };
 
+pub const ToolStringParam = struct {
+    tool_name: []const u8,
+    param_name: []const u8,
+};
+
+fn isDeclaredStringParam(string_params: []const ToolStringParam, tool_name: []const u8, param_name: []const u8) bool {
+    for (string_params) |sp| {
+        if (std.mem.eql(u8, sp.tool_name, tool_name) and std.mem.eql(u8, sp.param_name, param_name)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /// Parse Qwen4 `<function=NAME>\n<parameter=KEY>\nVAL\n</parameter>\n</function>` body (or JSON fallback)
 /// into an OpenAI-compatible `ParsedToolCall` (`encoding_qwen4.py` parity).
 pub fn parseQwenToolCall(
@@ -58,6 +76,16 @@ pub fn parseQwenToolCall(
     raw_body: []const u8,
     req_id: u64,
     tc_idx: usize,
+) !?ParsedToolCall {
+    return parseQwenToolCallWithSchema(alloc, raw_body, req_id, tc_idx, &.{});
+}
+
+pub fn parseQwenToolCallWithSchema(
+    alloc: std.mem.Allocator,
+    raw_body: []const u8,
+    req_id: u64,
+    tc_idx: usize,
+    string_params: []const ToolStringParam,
 ) !?ParsedToolCall {
     const trimmed = std.mem.trim(u8, raw_body, " \t\r\n");
     if (trimmed.len == 0) return null;
@@ -100,10 +128,12 @@ pub fn parseQwenToolCall(
             try appendJsonString(alloc, &args_json, key);
             try args_json.append(alloc, ':');
 
-            // Match `encoding_qwen4.py`: try `json.loads(val)` first; fallback to JSON string!
+            // Preserve declared string parameters (e.g. `write(path="a.json", content="{...}")`) as JSON strings;
+            // for non-string/untyped parameters match `encoding_qwen4.py`: try `json.loads(val)` first, fallback to string!
+            const force_string = isDeclaredStringParam(string_params, fn_name, key);
             const val_trim = std.mem.trim(u8, val_raw, " \t\r\n");
             var is_valid_json = false;
-            if (val_trim.len > 0) {
+            if (!force_string and val_trim.len > 0) {
                 if (std.json.parseFromSlice(std.json.Value, alloc, val_trim, .{})) |pv| {
                     pv.deinit();
                     is_valid_json = true;
@@ -186,6 +216,7 @@ pub const StreamSplitter = struct {
         tid: u32,
         req_id: u64,
         tc_idx: usize,
+        string_params: []const ToolStringParam,
     ) !?SplitEmit {
         if (tid == tokenizer.SpecialTokens.think_start) {
             const flushed = self.flushPending();
@@ -208,7 +239,7 @@ pub const StreamSplitter = struct {
         if (tid == tokenizer.SpecialTokens.tool_call_end) {
             self.in_tool_call = false;
             self.strip_leading_nl = true;
-            if (try parseQwenToolCall(alloc, self.tool_buf.items, req_id, tc_idx)) |tc| {
+            if (try parseQwenToolCallWithSchema(alloc, self.tool_buf.items, req_id, tc_idx, string_params)) |tc| {
                 self.tool_buf.clearRetainingCapacity();
                 return SplitEmit{ .kind = .tool_call, .tool_call = tc };
             }
@@ -361,6 +392,7 @@ const RequestState = struct {
     slot_id: u16 = 0,
     cur_tok: u32 = 0,
     generated: u32 = 0,
+    spec_synced: bool = true,
     sampler: sampler_mod.Sampler = undefined,
     ctrl: spec_mod.DepthController = undefined,
     all_toks: std.ArrayList(u32) = .empty,
@@ -482,7 +514,11 @@ pub const Server = struct {
 
             if (self.stopping.load(.acquire)) break;
 
-            // 2. Admit newly queued requests (check PrefixStateCache -> prefill only uncached suffix!)
+            // 2. Admit newly queued requests (flush any active C=1 deferred spec state first so `prefillSlot`
+            //    never clobbers shared tap/rollback buffers, then check PrefixStateCache -> prefill suffix!)
+            if (n_new > 0 and active.items.len > 0) {
+                for (active.items) |act_req| self.eng.flushPendingSpec(act_req.slot_id);
+            }
             for (newly_admitted[0..n_new]) |req| {
                 self.admitRequest(req, &active);
             }
@@ -505,21 +541,27 @@ pub const Server = struct {
             if (active.items.len == 0) continue;
 
             // 4. Decode step:
-            //    - Single greedy active stream + spec enabled -> blazing DFlash2 / MTP single-CB spec cycle!
-            //    - Multiple concurrent streams (or sampling) -> continuous-batching `decodeBatch` across all active slots!
+            //    - Single active stream with synced DFlash2/MTP state -> single-CB spec cycle (greedy OR exact stochastic!)
+            //    - Multiple concurrent streams (or unsynced stream) -> continuous-batching `decodeBatch` across all active slots!
             if (active.items.len == 1 and
                 self.cfg.spec_mode != .off and
-                active.items[0].params.temperature <= 1e-6 and
-                active.items[0].params.repetition_penalty == 1.0)
+                active.items[0].spec_synced)
             {
                 const req = active.items[0];
                 const rem = req.max_tokens - req.generated;
                 const d_want: u32 = @min(req.ctrl.nextDepth(), if (rem > 1) rem - 1 else 0);
                 var emitted: [engine_mod.max_spec_verify]u32 = undefined;
+                const use_sample = !sampler_mod.Sampler.isGreedy(req.params);
+                const recent_start = if (req.all_toks.items.len > 64) req.all_toks.items.len - 64 else 0;
+                const sample_ctx: ?engine_mod.SpecSampleCtx = if (use_sample) .{
+                    .sampler = &req.sampler,
+                    .params = req.params,
+                    .recent_tokens = req.all_toks.items[recent_start..],
+                } else null;
                 const spec_res = (if (self.cfg.spec_mode == .dflash2)
-                    self.eng.decodeSpecDFlash2Step(req.slot_id, req.cur_tok, d_want, &emitted)
+                    self.eng.decodeSpecDFlash2StepEx(req.slot_id, req.cur_tok, d_want, sample_ctx, &emitted)
                 else
-                    self.eng.decodeSpecMtpStep(req.slot_id, req.cur_tok, d_want, &emitted)) catch |err| {
+                    self.eng.decodeSpecMtpStepEx(req.slot_id, req.cur_tok, d_want, sample_ctx, &emitted)) catch |err| {
                     log_print("[serve] spec step error on req {d}: {}\n", .{ req.id, err });
                     self.finishActiveRequest(req, .err, false);
                     _ = active.swapRemove(0);
@@ -557,9 +599,14 @@ pub const Server = struct {
                 }
             } else {
                 const C = active.items.len;
+                var batch_reqs: [256]*RequestState = undefined;
+                var done_reasons: [256]FinishReason = undefined;
                 for (active.items, 0..) |req, i| {
+                    batch_reqs[i] = req;
                     slot_ids[i] = req.slot_id;
                     in_toks[i] = req.cur_tok;
+                    // Batched decode does not update per-slot DFlash2/MTP KV caches, so mark unsynced
+                    if (self.cfg.spec_mode != .off) req.spec_synced = false;
                 }
                 const step_ms = self.eng.decodeBatch(slot_ids[0..C], in_toks[0..C], next_toks[0..C]) catch |err| {
                     log_print("[serve] decodeBatch error (C={d}): {}\n", .{ C, err });
@@ -568,11 +615,10 @@ pub const Server = struct {
                     continue;
                 };
 
-                var i: usize = 0;
-                var row: usize = 0;
-                while (i < active.items.len) : (row += 1) {
-                    const req = active.items[i];
-                    const use_sample = (req.params.temperature > 1e-6 or req.params.repetition_penalty != 1.0);
+                // Match `batch_reqs[row]` 1:1 with `next_toks[row]` & `logitsRowBf16(row)` BEFORE mutating `active`!
+                for (0..C) |row| {
+                    const req = batch_reqs[row];
+                    const use_sample = !sampler_mod.Sampler.isGreedy(req.params);
                     const t: u32 = if (use_sample) blk: {
                         const recent_start = if (req.all_toks.items.len > 64) req.all_toks.items.len - 64 else 0;
                         break :blk req.sampler.sample(self.eng.logitsRowBf16(row), req.params, req.all_toks.items[recent_start..]);
@@ -594,12 +640,18 @@ pub const Server = struct {
                     }
                     _ = c.pthread_cond_signal(&req.cv);
                     _ = c.pthread_mutex_unlock(&req.mu);
+                    done_reasons[row] = done_reason;
+                }
 
-                    if (done_reason != .none) {
-                        self.finishActiveRequest(req, done_reason, done_reason == .stop and !use_sample);
-                        _ = active.swapRemove(i);
+                // Rebuild `active` in order and finalize finished requests after all rows have been matched!
+                active.clearRetainingCapacity();
+                for (0..C) |row| {
+                    const req = batch_reqs[row];
+                    if (done_reasons[row] != .none) {
+                        const can_cache = (done_reasons[row] == .stop and req.spec_synced);
+                        self.finishActiveRequest(req, done_reasons[row], can_cache);
                     } else {
-                        i += 1;
+                        active.appendAssumeCapacity(req);
                     }
                 }
             }
@@ -643,7 +695,7 @@ pub const Server = struct {
         req.all_toks.appendSlice(req.allocator, prompt) catch {};
 
         // Check PrefixStateCache first!
-        const use_sample = (req.params.temperature > 1e-6 or req.params.repetition_penalty != 1.0);
+        const use_sample = !sampler_mod.Sampler.isGreedy(req.params);
         var rest = self.prefix_cache.restoreToSlot(self.eng, slot_id, prompt) catch prefix_mod.RestoreResult{};
         if (rest.exact_next_token != null and use_sample) {
             // Stochastic sampling needs live logits at the final prompt token; re-prefill only if cache had exact full match
@@ -723,15 +775,18 @@ pub const Server = struct {
     }
 
     fn finishActiveRequest(self: *Server, req: *RequestState, reason: FinishReason, try_save_cache: bool) void {
-        if (try_save_cache and self.cfg.prefix_cache_entries > 0 and req.all_toks.items.len >= 32 and self.eng.mtp == null) {
-            // Note: `slot.seq_len` is `all_toks.len - 1` because `cur_tok` was generated but not yet fed forward.
+        if (try_save_cache and self.cfg.prefix_cache_entries > 0 and req.all_toks.items.len >= 32 and self.eng.mtp == null and
+            (self.eng.dflash2 == null or req.spec_synced))
+        {
+            // Only save if `slot.seq_len == all_toks.len` (exact match between slot state and token history).
             const slot_len = self.eng.scheduler.slots[req.slot_id].seq_len;
-            if (slot_len >= 32 and slot_len <= req.all_toks.items.len) {
+            if (slot_len >= 32 and slot_len == req.all_toks.items.len) {
+                const next_tok: u32 = if (reason == .stop) tokenizer.SpecialTokens.im_end else req.cur_tok;
                 self.prefix_cache.saveFromSlot(
                     self.eng,
                     req.slot_id,
                     req.all_toks.items[0..slot_len],
-                    req.cur_tok,
+                    next_tok,
                     null,
                 ) catch {};
                 self.prefix_entries_gauge.store(@intCast(self.prefix_cache.count()), .release);
@@ -775,12 +830,19 @@ pub const Server = struct {
         }
 
         log_print("qwen4max OpenAI server listening on http://{s}:{d}\n", .{ self.cfg.host, self.cfg.port });
-        log_print("  Model: {s} | KV: {s} | Spec: {s} | MaxBatch: {d} | PrefixCache: {d} entries\n", .{
+        log_print("  Model: {s} | KV: {s} | Spec: {s} | MaxBatch: {d} | Ctx: {d} | PrefixCache: {d} entries\n", .{
             self.cfg.model_name,
             @tagName(self.eng.cfg.kv_mode),
             @tagName(self.cfg.spec_mode),
             self.cfg.max_batch,
+            self.eng.cfg.max_seq_len,
             self.cfg.prefix_cache_entries,
+        });
+        log_print("  Default Sampling: temperature={d:.2} top_p={d:.2} top_k={d} presence_penalty={d:.2}\n", .{
+            self.cfg.default_temperature,
+            self.cfg.default_top_p,
+            self.cfg.default_top_k,
+            self.cfg.default_presence_penalty,
         });
         log_print("  Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions\n", .{});
 
@@ -925,16 +987,22 @@ pub const Server = struct {
 
         var max_tokens: u32 = 512;
         if (obj.get("max_completion_tokens") orelse obj.get("max_tokens")) |mt| {
-            if (mt == .integer and mt.integer > 0) max_tokens = @intCast(@min(mt.integer, 65536));
+            if (mt == .integer and mt.integer > 0) max_tokens = @intCast(@min(mt.integer, @as(i64, self.eng.cfg.max_seq_len)));
         }
 
-        var params = sampler_mod.SamplingParams{};
-        if (obj.get("temperature")) |tv| params.temperature = jsonAsFloat(tv, 0.0);
-        if (obj.get("top_p")) |pv| params.top_p = jsonAsFloat(pv, 1.0);
+        var params = sampler_mod.SamplingParams{
+            .temperature = self.cfg.default_temperature,
+            .top_p = self.cfg.default_top_p,
+            .top_k = self.cfg.default_top_k,
+            .presence_penalty = self.cfg.default_presence_penalty,
+        };
+        if (obj.get("temperature")) |tv| params.temperature = jsonAsFloat(tv, self.cfg.default_temperature);
+        if (obj.get("top_p")) |pv| params.top_p = jsonAsFloat(pv, self.cfg.default_top_p);
         if (obj.get("top_k")) |kv| {
-            if (kv == .integer and kv.integer > 0) params.top_k = @intCast(kv.integer);
+            if (kv == .integer and kv.integer >= 0) params.top_k = @intCast(kv.integer);
         }
         if (obj.get("repetition_penalty")) |rv| params.repetition_penalty = jsonAsFloat(rv, 1.0);
+        if (obj.get("presence_penalty")) |ppv| params.presence_penalty = jsonAsFloat(ppv, self.cfg.default_presence_penalty);
         if (obj.get("seed")) |sv| {
             if (sv == .integer and sv.integer > 0) params.seed = @intCast(sv.integer);
         }
@@ -954,6 +1022,7 @@ pub const Server = struct {
         }
 
         // Encode prompt tokens (chat messages + optional OpenAI tools, or raw completion prompt)
+        var tool_string_params: std.ArrayList(ToolStringParam) = .empty;
         const prompt_ids: []u32 = if (is_chat) blk: {
             const mv = obj.get("messages") orelse {
                 try sendJsonError(fd, alloc, 400, "missing 'messages' array");
@@ -964,25 +1033,19 @@ pub const Server = struct {
                 return;
             }
 
-            // Normalize optional OpenAI `tools` definitions into compact JSON lines
+            // Normalize optional OpenAI `tools` definitions into compact JSON lines & collect declared string params
             var tools_json: std.ArrayList([]const u8) = .empty;
             if (obj.get("tools")) |tv| {
                 if (tv == .array) {
                     for (tv.array.items) |titem| {
                         if (titem != .object) continue;
-                        if (titem.object.get("function")) |fn_val| {
-                            var wrapped: std.ArrayList(u8) = .empty;
-                            try wrapped.appendSlice(alloc, "{\"type\":\"function\",\"function\":");
-                            try wrapped.appendSlice(alloc, try std.json.Stringify.valueAlloc(alloc, fn_val, .{}));
-                            try wrapped.append(alloc, '}');
-                            try tools_json.append(alloc, wrapped.items);
-                        } else {
-                            var wrapped: std.ArrayList(u8) = .empty;
-                            try wrapped.appendSlice(alloc, "{\"type\":\"function\",\"function\":");
-                            try wrapped.appendSlice(alloc, try std.json.Stringify.valueAlloc(alloc, titem, .{}));
-                            try wrapped.append(alloc, '}');
-                            try tools_json.append(alloc, wrapped.items);
-                        }
+                        const fn_obj_val = titem.object.get("function") orelse titem;
+                        try collectStringParams(alloc, fn_obj_val, &tool_string_params);
+                        var wrapped: std.ArrayList(u8) = .empty;
+                        try wrapped.appendSlice(alloc, "{\"type\":\"function\",\"function\":");
+                        try wrapped.appendSlice(alloc, try std.json.Stringify.valueAlloc(alloc, fn_obj_val, .{}));
+                        try wrapped.append(alloc, '}');
+                        try tools_json.append(alloc, wrapped.items);
                     }
                 }
             }
@@ -1088,6 +1151,19 @@ pub const Server = struct {
         var read_idx: usize = 0;
 
         if (stream) {
+            // Wait for admission / first token BEFORE sending HTTP 200 headers so admission errors return real 400/503 JSON!
+            _ = c.pthread_mutex_lock(&req.mu);
+            while (req.out_tokens.items.len == 0 and !req.engine_done) {
+                _ = c.pthread_cond_wait(&req.cv, &req.mu);
+            }
+            const pre_err = if (req.out_tokens.items.len == 0) req.err_msg else null;
+            _ = c.pthread_mutex_unlock(&req.mu);
+            if (pre_err) |em| {
+                const status: u16 = if (std.mem.eql(u8, em, "no free slots")) 503 else 400;
+                try sendJsonError(fd, alloc, status, em);
+                return;
+            }
+
             const sse_hdr =
                 "HTTP/1.1 200 OK\r\n" ++
                 "Content-Type: text/event-stream; charset=utf-8\r\n" ++
@@ -1099,6 +1175,7 @@ pub const Server = struct {
             var sent_role = false;
             var stop_hit = false;
             var tool_call_count: usize = 0;
+            var reasoning_toks: u32 = 0;
             var content_tail: std.ArrayList(u8) = .empty;
             var chunk_buf: std.ArrayList(u8) = .empty;
 
@@ -1128,7 +1205,10 @@ pub const Server = struct {
                 _ = c.pthread_mutex_unlock(&req.mu);
 
                 for (batch_toks[0..n_batch]) |tid| {
-                    if (try splitter.pushToken(alloc, self.tok, tid, req.id, tool_call_count)) |em| {
+                    const was_think = splitter.in_think and !splitter.in_tool_call and
+                        tid != tokenizer.SpecialTokens.think_end and tid != tokenizer.SpecialTokens.tool_call_start;
+                    if (was_think and tid < self.tok.num_base_tokens) reasoning_toks += 1;
+                    if (try splitter.pushToken(alloc, self.tok, tid, req.id, tool_call_count, tool_string_params.items)) |em| {
                         if (em.kind == .tool_call) {
                             if (em.tool_call) |tc| {
                                 chunk_buf.clearRetainingCapacity();
@@ -1181,7 +1261,7 @@ pub const Server = struct {
             _ = c.pthread_mutex_unlock(&req.mu);
 
             chunk_buf.clearRetainingCapacity();
-            try formatSseFinal(alloc, &chunk_buf, is_chat, req_id_str, created, req.model_name, fin, include_usage, p_toks, c_toks, cached_t);
+            try formatSseFinal(alloc, &chunk_buf, is_chat, req_id_str, created, req.model_name, fin, include_usage, p_toks, c_toks, cached_t, reasoning_toks);
             _ = sendAll(fd, chunk_buf.items);
             _ = sendAll(fd, "data: [DONE]\n\n");
         } else {
@@ -1201,16 +1281,21 @@ pub const Server = struct {
             _ = c.pthread_mutex_unlock(&req.mu);
 
             if (err_msg) |em| {
-                try sendJsonError(fd, alloc, 400, em);
+                const status: u16 = if (std.mem.eql(u8, em, "no free slots")) 503 else 400;
+                try sendJsonError(fd, alloc, status, em);
                 return;
             }
 
             var reasoning_out: std.ArrayList(u8) = .empty;
             var content_out: std.ArrayList(u8) = .empty;
             var tool_calls_out: std.ArrayList(ParsedToolCall) = .empty;
+            var reasoning_toks: u32 = 0;
             var eff_fin = fin;
             for (toks_copy) |tid| {
-                if (try splitter.pushToken(alloc, self.tok, tid, req.id, tool_calls_out.items.len)) |em| {
+                const was_think = splitter.in_think and !splitter.in_tool_call and
+                    tid != tokenizer.SpecialTokens.think_end and tid != tokenizer.SpecialTokens.tool_call_start;
+                if (was_think and tid < self.tok.num_base_tokens) reasoning_toks += 1;
+                if (try splitter.pushToken(alloc, self.tok, tid, req.id, tool_calls_out.items.len, tool_string_params.items)) |em| {
                     if (em.kind == .tool_call) {
                         if (em.tool_call) |tc| try tool_calls_out.append(alloc, tc);
                     } else if (em.kind == .reasoning) {
@@ -1267,10 +1352,10 @@ pub const Server = struct {
                     }
                     try out.append(alloc, ']');
                 }
-                var b1: [384]u8 = undefined;
+                var b1: [448]u8 = undefined;
                 const dec_tps = if (c_toks > 1 and dec_ms > 0.001) @as(f64, @floatFromInt(c_toks - 1)) / (dec_ms / 1000.0) else 0.0;
-                try out.appendSlice(alloc, try std.fmt.bufPrint(&b1, "}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}}},\"timings\":{{\"ttft_ms\":{d:.2},\"decode_ms\":{d:.2},\"decode_tok_s\":{d:.1}}}}}", .{
-                    eff_fin.asStr(), p_toks, c_toks, p_toks + c_toks, cached_t, ttft_ms, dec_ms, dec_tps,
+                try out.appendSlice(alloc, try std.fmt.bufPrint(&b1, "}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}},\"completion_tokens_details\":{{\"reasoning_tokens\":{d}}}}},\"timings\":{{\"ttft_ms\":{d:.2},\"decode_ms\":{d:.2},\"decode_tok_s\":{d:.1}}}}}", .{
+                    eff_fin.asStr(), p_toks, c_toks, p_toks + c_toks, cached_t, reasoning_toks, ttft_ms, dec_ms, dec_tps,
                 }));
             } else {
                 try out.appendSlice(alloc, "{\"id\":");
@@ -1360,6 +1445,7 @@ fn formatSseFinal(
     p_toks: u32,
     c_toks: u32,
     cached_t: u32,
+    reasoning_t: u32,
 ) !void {
     try out.appendSlice(alloc, "data: {\"id\":");
     try appendJsonString(alloc, out, req_id);
@@ -1374,12 +1460,33 @@ fn formatSseFinal(
         try out.appendSlice(alloc, try std.fmt.bufPrint(&b1, ",\"choices\":[{{\"index\":0,\"text\":\"\",\"finish_reason\":\"{s}\"}}]", .{fin.asStr()}));
     }
     if (include_usage) {
-        var b2: [192]u8 = undefined;
-        try out.appendSlice(alloc, try std.fmt.bufPrint(&b2, ",\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}}}", .{
-            p_toks, c_toks, p_toks + c_toks, cached_t,
+        var b2: [256]u8 = undefined;
+        try out.appendSlice(alloc, try std.fmt.bufPrint(&b2, ",\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}},\"completion_tokens_details\":{{\"reasoning_tokens\":{d}}}}}", .{
+            p_toks, c_toks, p_toks + c_toks, cached_t, reasoning_t,
         }));
     }
     try out.appendSlice(alloc, "}\n\n");
+}
+
+fn collectStringParams(alloc: std.mem.Allocator, fn_val: std.json.Value, out: *std.ArrayList(ToolStringParam)) !void {
+    if (fn_val != .object) return;
+    const name_val = fn_val.object.get("name") orelse return;
+    if (name_val != .string or name_val.string.len == 0) return;
+    const params_val = fn_val.object.get("parameters") orelse return;
+    if (params_val != .object) return;
+    const props_val = params_val.object.get("properties") orelse return;
+    if (props_val != .object) return;
+    var it = props_val.object.iterator();
+    while (it.next()) |kv| {
+        if (kv.value_ptr.* != .object) continue;
+        const type_val = kv.value_ptr.*.object.get("type") orelse continue;
+        if (type_val == .string and std.mem.eql(u8, type_val.string, "string")) {
+            try out.append(alloc, .{
+                .tool_name = name_val.string,
+                .param_name = kv.key_ptr.*,
+            });
+        }
+    }
 }
 
 fn findStopMatch(haystack: []const u8, stops: []const ?[]u8) ?usize {
@@ -1526,4 +1633,23 @@ test "StreamSplitter UTF-8 buffering and JSON escaping" {
     try std.testing.expectEqualStrings("call_7_0", tc.id);
     try std.testing.expectEqualStrings("bash", tc.name);
     try std.testing.expectEqualStrings("{\"command\":\"ls -la /tmp\",\"timeout\":30,\"nested\":{\"a\":1,\"b\":true}}", tc.arguments_json);
+
+    // Schema-aware tool call parsing: declared `"type": "string"` parameter holding valid JSON MUST remain a JSON string!
+    const raw_write_json =
+        \\<function=write>
+        \\<parameter=path>
+        \\src/i18n/en.json
+        \\</parameter>
+        \\<parameter=content>
+        \\{"title":"Sona","ok":true}
+        \\</parameter>
+        \\</function>
+    ;
+    const str_params = [_]ToolStringParam{
+        .{ .tool_name = "write", .param_name = "path" },
+        .{ .tool_name = "write", .param_name = "content" },
+    };
+    const tc_str = (try parseQwenToolCallWithSchema(a, raw_write_json, 8, 0, &str_params)).?;
+    try std.testing.expectEqualStrings("write", tc_str.name);
+    try std.testing.expectEqualStrings("{\"path\":\"src/i18n/en.json\",\"content\":\"{\\\"title\\\":\\\"Sona\\\",\\\"ok\\\":true}\"}", tc_str.arguments_json);
 }

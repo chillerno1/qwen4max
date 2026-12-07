@@ -1156,10 +1156,14 @@ test "GPU vs GPU parity: Token-Sorted Exact-Factored NAX MoE (M=45) vs decode Mo
     c.q4_metal_set_bytes(ctx, &pm, @sizeOf(c.Q4MoeParams), 7);
     c.q4_metal_dispatch_threadgroups(ctx, k_w2_dec, H / 4, rows, 1, 128, 1, 1);
 
-    // Accelerated: Zero-Spill Double-Buffered BM=32/64 NAX MoE + hoisted xsum!
+    // Accelerated: Zero-`As` Double-Buffered BM=32/64 NAX MoE + hoisted xsum + moe_gather_x!
     const k_xs = c.q4_metal_get_kernel(ctx, "q4_xsum_gs64");
+    const k_gx = c.q4_metal_get_kernel(ctx, "q4_moe_gather_x");
+    try std.testing.expect(k_xs >= 0 and k_gx >= 0);
     const xs_x = c.q4_metal_alloc_shared(ctx, rows * (H / 64) * 4) orelse return error.AllocFailed;
     defer c.q4_metal_buf_free(xs_x);
+    const xs_x_sorted = c.q4_metal_alloc_shared(ctx, rows * K_TOP * (H / 64) * 4) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(xs_x_sorted);
     const xs_a = c.q4_metal_alloc_shared(ctx, rows * K_TOP * (I / 64) * 4) orelse return error.AllocFailed;
     defer c.q4_metal_buf_free(xs_a);
 
@@ -1176,7 +1180,16 @@ test "GPU vs GPU parity: Token-Sorted Exact-Factored NAX MoE (M=45) vs decode Mo
     c.q4_metal_set_bytes(ctx, &ps, @sizeOf(c.Q4MoeSortParams), 4);
     c.q4_metal_dispatch_threadgroups(ctx, k_build, 1, 1, 1, 256, 1, 1);
 
+    // Pre-gather x & xsum into contiguous partial_out (aliased as x_sorted) & xs_x_sorted!
     c.q4_metal_set_buf(ctx, x_buf, 0, 0);
+    c.q4_metal_set_buf(ctx, xs_x, 0, 1);
+    c.q4_metal_set_buf(ctx, sorted_rk, 0, 2);
+    c.q4_metal_set_buf(ctx, partial_out, 0, 3);
+    c.q4_metal_set_buf(ctx, xs_x_sorted, 0, 4);
+    c.q4_metal_set_bytes(ctx, &pm, @sizeOf(c.Q4MoeParams), 5);
+    c.q4_metal_dispatch_threadgroups(ctx, k_gx, rows * K_TOP, 1, 1, 256, 1, 1);
+
+    c.q4_metal_set_buf(ctx, partial_out, 0, 0);
     c.q4_metal_set_buf(ctx, sorted_rk, 0, 1);
     c.q4_metal_set_buf(ctx, tiles_buf, 0, 2);
     c.q4_metal_set_buf(ctx, tcnt_buf, 0, 3);
@@ -1185,7 +1198,7 @@ test "GPU vs GPU parity: Token-Sorted Exact-Factored NAX MoE (M=45) vs decode Mo
     c.q4_metal_set_buf(ctx, bi13_buf, 0, 6);
     c.q4_metal_set_buf(ctx, act_sorted, 0, 7);
     c.q4_metal_set_bytes(ctx, &pm, @sizeOf(c.Q4MoeParams), 8);
-    c.q4_metal_set_buf(ctx, xs_x, 0, 9);
+    c.q4_metal_set_buf(ctx, xs_x_sorted, 0, 9);
     c.q4_metal_dispatch_threadgroups(ctx, k_w13_nax, I / 32, max_tiles, 1, 128, 1, 1);
 
     const pxa = c.Q4XsumParams{ .rows = rows * K_TOP, .K = I };
@@ -1564,4 +1577,121 @@ test "GPU vs GPU parity: Parallel MoE Router + Two-Level Argmax" {
     try std.testing.expectEqual(@as(u32, 123_456), op[0]);
     try std.testing.expectEqual(@as(u32, 0), op[1]);
     try std.testing.expectEqual(@as(u32, V - 1), op[2]);
+}
+
+test "GPU vs GPU parity: NAX FlashAttention QSA Prefill (M=73, pos0=16, paged) vs q4_qsa_attn_paged" {
+    const ctx = try openTestMetal();
+    defer c.q4_metal_free(ctx);
+
+    const k_ref = c.q4_metal_get_kernel(ctx, "q4_qsa_attn_paged");
+    const k_nax = c.q4_metal_get_kernel(ctx, "q4_qsa_attn_nax_prefill");
+    try std.testing.expect(k_ref >= 0 and k_nax >= 0);
+
+    const M: usize = 73; // 4 full 16-row tiles + 9-row tail!
+    const pos0: usize = 16; // non-zero chunked prefill offset!
+    const total_kv: usize = pos0 + M; // 89 tokens -> 6 KV blocks of 16
+    const n_heads: usize = 16;
+    const n_kv: usize = 2;
+    const D: usize = 256;
+    const blk_toks: usize = 16;
+    const max_blks: usize = 8;
+
+    const q_buf = c.q4_metal_alloc_shared(ctx, M * n_heads * D * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(q_buf);
+    const g_buf = c.q4_metal_alloc_shared(ctx, M * n_heads * D * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(g_buf);
+    const k_pool = c.q4_metal_alloc_shared(ctx, max_blks * n_kv * blk_toks * D * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(k_pool);
+    const v_pool = c.q4_metal_alloc_shared(ctx, max_blks * n_kv * blk_toks * D * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(v_pool);
+    const sl_buf = c.q4_metal_alloc_shared(ctx, M * 4) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(sl_buf);
+    const pos_buf = c.q4_metal_alloc_shared(ctx, M * 4) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(pos_buf);
+    const btbl_buf = c.q4_metal_alloc_shared(ctx, max_blks * 4) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(btbl_buf);
+    const sel_b = c.q4_metal_alloc_shared(ctx, M * 4) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(sel_b);
+    const sel_c = c.q4_metal_alloc_shared(ctx, M * 4) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(sel_c);
+    const out_ref = c.q4_metal_alloc_shared(ctx, M * n_heads * D * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(out_ref);
+    const out_nax = c.q4_metal_alloc_shared(ctx, M * n_heads * D * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(out_nax);
+
+    const qp: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(q_buf).?));
+    const gp: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(g_buf).?));
+    const kp: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(k_pool).?));
+    const vp: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(v_pool).?));
+    const slp: [*]u32 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(sl_buf).?));
+    const posp: [*]u32 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(pos_buf).?));
+    const btp: [*]u32 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(btbl_buf).?));
+    const scp: [*]u32 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(sel_c).?));
+
+    for (0..M * n_heads * D) |i| {
+        qp[i] = f32ToBf16(deterministicVal(i + 17) * 1.5);
+        gp[i] = f32ToBf16(deterministicVal(i + 89));
+    }
+    for (0..max_blks * n_kv * blk_toks * D) |i| {
+        kp[i] = f32ToBf16(deterministicVal(i + 211) * 1.5);
+        vp[i] = f32ToBf16(deterministicVal(i + 503));
+    }
+    // Non-contiguous physical KV block mapping to stress paged block_tables!
+    const perm = [_]u32{ 5, 2, 7, 0, 4, 1, 6, 3 };
+    for (0..max_blks) |b| btp[b] = perm[b];
+    for (0..M) |r| {
+        slp[r] = 0;
+        posp[r] = @intCast(pos0 + r);
+        scp[r] = 0;
+    }
+    _ = total_kv;
+
+    const pa = c.Q4QsaAttnParams{
+        .n_tokens = M,
+        .n_heads = n_heads,
+        .n_kv_heads = n_kv,
+        .head_dim = D,
+        .kv_block_tokens = blk_toks,
+        .max_blocks_per_seq = max_blks,
+        .compress_ratio = 64,
+        .max_sel_blocks = 33,
+        .token_budget = 2048,
+        .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(D))),
+        .flags = 2, // dense_only fast path
+    };
+
+    c.q4_metal_begin(ctx, 0);
+    c.q4_metal_set_buf(ctx, q_buf, 0, 0);
+    c.q4_metal_set_buf(ctx, g_buf, 0, 1);
+    c.q4_metal_set_buf(ctx, k_pool, 0, 2);
+    c.q4_metal_set_buf(ctx, v_pool, 0, 3);
+    c.q4_metal_set_buf(ctx, sl_buf, 0, 4);
+    c.q4_metal_set_buf(ctx, pos_buf, 0, 5);
+    c.q4_metal_set_buf(ctx, btbl_buf, 0, 6);
+    c.q4_metal_set_buf(ctx, sel_b, 0, 7);
+    c.q4_metal_set_buf(ctx, sel_c, 0, 8);
+    c.q4_metal_set_buf(ctx, out_ref, 0, 9);
+    c.q4_metal_set_bytes(ctx, &pa, @sizeOf(c.Q4QsaAttnParams), 10);
+    c.q4_metal_dispatch_threadgroups(ctx, k_ref, n_heads, M, 1, 128, 1, 1);
+
+    c.q4_metal_set_buf(ctx, q_buf, 0, 0);
+    c.q4_metal_set_buf(ctx, g_buf, 0, 1);
+    c.q4_metal_set_buf(ctx, k_pool, 0, 2);
+    c.q4_metal_set_buf(ctx, v_pool, 0, 3);
+    c.q4_metal_set_buf(ctx, sl_buf, 0, 4);
+    c.q4_metal_set_buf(ctx, pos_buf, 0, 5);
+    c.q4_metal_set_buf(ctx, btbl_buf, 0, 6);
+    c.q4_metal_set_buf(ctx, out_nax, 0, 7);
+    c.q4_metal_set_bytes(ctx, &pa, @sizeOf(c.Q4QsaAttnParams), 8);
+    c.q4_metal_dispatch_threadgroups(ctx, k_nax, n_heads, (M + 15) / 16, 1, 128, 1, 1);
+    _ = c.q4_metal_commit_wait(ctx);
+
+    const pr: [*]const u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(out_ref).?));
+    const pn: [*]const u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(out_nax).?));
+    var max_err: f32 = 0.0;
+    for (0..M * n_heads * D) |i| {
+        const e = @abs(bf16ToF32(pr[i]) - bf16ToF32(pn[i]));
+        if (e > max_err) max_err = e;
+    }
+    try std.testing.expect(max_err < 0.02);
 }

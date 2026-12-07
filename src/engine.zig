@@ -66,6 +66,7 @@ const KernelIds = struct {
     qsa_idx2: c_int,
     qsa_idx3: c_int,
     qsa_attn: c_int,
+    qsa_attn_nax_prefill: c_int,
     moe_route_logits: c_int,
     moe_route_logits_nax: c_int,
     moe_route_select: c_int,
@@ -73,6 +74,7 @@ const KernelIds = struct {
     moe_w13_decode_shared: c_int,
     moe_w2_slot_shared: c_int,
     moe_build_tiles: c_int,
+    moe_gather_x: c_int,
     moe_w13_nax: c_int,
     moe_w2_nax: c_int,
     moe_sum_k: c_int,
@@ -105,6 +107,7 @@ const KernelIds = struct {
             .qsa_idx2 = try req(ctx, "q4_qsa_idx_pool_blocks"),
             .qsa_idx3 = try req(ctx, "q4_qsa_idx_select_topk"),
             .qsa_attn = try req(ctx, "q4_qsa_attn_paged"),
+            .qsa_attn_nax_prefill = try req(ctx, "q4_qsa_attn_nax_prefill"),
             .moe_route_logits = try req(ctx, "q4_moe_route_logits"),
             .moe_route_logits_nax = try req(ctx, "q4_moe_route_logits_nax"),
             .moe_route_select = try req(ctx, "q4_moe_route_select"),
@@ -112,6 +115,7 @@ const KernelIds = struct {
             .moe_w13_decode_shared = try req(ctx, "q4_moe_w13_decode_shared"),
             .moe_w2_slot_shared = try req(ctx, "q4_moe_w2_slot_shared"),
             .moe_build_tiles = try req(ctx, "q4_moe_build_tiles"),
+            .moe_gather_x = try req(ctx, "q4_moe_gather_x"),
             .moe_w13_nax = try req(ctx, "q4_moe_w13_nax"),
             .moe_w2_nax = try req(ctx, "q4_moe_w2_nax"),
             .moe_sum_k = try req(ctx, "q4_moe_sum_k"),
@@ -199,6 +203,7 @@ pub const Engine = struct {
 
     // MoE scratch (decode + Token-Sorted Metal 4.0 NAX)
     xsum_buf: *metal.Q4MetalBuf, // [max_rows, 128] F32 hoisted activation group sums
+    moe_xsum_sorted_buf: *metal.Q4MetalBuf, // [max_rows * 8, 32] F32 sorted xsum for W13 NAX
     moe_decode_map_buf: *metal.Q4MetalBuf, // Q4DecodeExpertMap (`M <= 16`)
     moe_router_logits_buf: *metal.Q4MetalBuf, // [max_rows, 256] F32
     moe_topk_idx_buf: *metal.Q4MetalBuf, // [max_rows, 8] U32
@@ -313,6 +318,7 @@ pub const Engine = struct {
             .qsa_attn_buf = try allocShared(ctx, mr * Arch.qsa_q_dim * 2),
 
             .xsum_buf = try allocShared(ctx, mr * (Arch.hc_dim / 64) * 4),
+            .moe_xsum_sorted_buf = try allocShared(ctx, mr * Arch.top_k * (Arch.hidden_size / 64) * 4),
             .moe_decode_map_buf = try allocShared(ctx, @sizeOf(metal.Q4DecodeExpertMap)),
             .moe_router_logits_buf = try allocShared(ctx, mr * Arch.num_experts * 4),
             .moe_topk_idx_buf = try allocShared(ctx, mr * Arch.top_k * 4),
@@ -354,7 +360,7 @@ pub const Engine = struct {
             self.qsa_qproj_buf,         self.qsa_kproj_buf,   self.qsa_vproj_buf,
             self.qsa_q_buf,             self.qsa_gate_buf,    self.qsa_idx_qk_buf,
             self.qsa_qidx_buf,          self.qsa_sel_blks_buf, self.qsa_sel_cnt_buf,
-            self.qsa_attn_buf,          self.xsum_buf,         self.moe_decode_map_buf,
+            self.qsa_attn_buf,          self.xsum_buf,         self.moe_xsum_sorted_buf, self.moe_decode_map_buf,
             self.moe_router_logits_buf, self.moe_topk_idx_buf,
             self.moe_topk_w_buf,        self.moe_act_buf,     self.moe_sorted_rk_buf,
             self.moe_tiles_buf,         self.moe_tile_cnt_buf, self.moe_partial_out_buf,
@@ -700,7 +706,7 @@ pub const Engine = struct {
         self.encodeQmm(self.gdn_ynorm_buf, 0, gdn.out_proj, self.sub_out_buf, 0, M);
     }
 
-    fn encodeQsaLayer(self: *const Engine, qsa: weights_mod.QsaLayerRef, qsa_idx: u8, M: u32) void {
+    fn encodeQsaLayer(self: *const Engine, qsa: weights_mod.QsaLayerRef, qsa_idx: u8, M: u32, is_batched: bool, max_pos: u32) void {
         const wb = self.weights.gpu_buf;
         const ms: usize = self.cfg.max_slots;
         const kv_layer_off = @as(usize, qsa_idx) * @as(usize, self.cfg.total_kv_blocks) * Arch.qsa_num_kv_heads * sched_mod.kv_block_tokens * Arch.qsa_head_dim * 2;
@@ -767,14 +773,17 @@ pub const Engine = struct {
         metal.q4_metal_set_bytes(self.ctx, &p_idx, @sizeOf(metal.Q4QsaIdxParams), 5);
         metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.qsa_idx2, M, 1, 1, 32, 1, 1);
 
-        metal.q4_metal_set_buf(self.ctx, self.qsa_qidx_buf, 0, 0);
-        metal.q4_metal_set_buf(self.ctx, self.qsa_idx_blk_k, idx_blk_off, 1);
-        metal.q4_metal_set_buf(self.ctx, self.qsa_sel_blks_buf, 0, 2);
-        metal.q4_metal_set_buf(self.ctx, self.qsa_sel_cnt_buf, 0, 3);
-        metal.q4_metal_set_buf(self.ctx, self.slot_ids_buf, 0, 4);
-        metal.q4_metal_set_buf(self.ctx, self.token_pos_buf, 0, 5);
-        metal.q4_metal_set_bytes(self.ctx, &p_idx, @sizeOf(metal.Q4QsaIdxParams), 6);
-        metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.qsa_idx3, M, 1, 1, 256, 1, 1);
+        const is_dense_only = (max_pos + 1 <= Arch.indexer_budget);
+        if (!is_dense_only) {
+            metal.q4_metal_set_buf(self.ctx, self.qsa_qidx_buf, 0, 0);
+            metal.q4_metal_set_buf(self.ctx, self.qsa_idx_blk_k, idx_blk_off, 1);
+            metal.q4_metal_set_buf(self.ctx, self.qsa_sel_blks_buf, 0, 2);
+            metal.q4_metal_set_buf(self.ctx, self.qsa_sel_cnt_buf, 0, 3);
+            metal.q4_metal_set_buf(self.ctx, self.slot_ids_buf, 0, 4);
+            metal.q4_metal_set_buf(self.ctx, self.token_pos_buf, 0, 5);
+            metal.q4_metal_set_bytes(self.ctx, &p_idx, @sizeOf(metal.Q4QsaIdxParams), 6);
+            metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.qsa_idx3, M, 1, 1, 256, 1, 1);
+        }
 
         const p_attn = metal.Q4QsaAttnParams{
             .n_tokens = M,
@@ -787,20 +796,34 @@ pub const Engine = struct {
             .max_sel_blocks = Arch.indexer_block_topk + 1,
             .token_budget = Arch.indexer_budget,
             .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(Arch.qsa_head_dim))),
-            .flags = if (self.cfg.exec_mode == .bit_locked) 1 else 0,
+            .flags = (@as(u32, if (self.cfg.exec_mode == .bit_locked) 1 else 0)) | (@as(u32, if (is_dense_only) 2 else 0)),
         };
-        metal.q4_metal_set_buf(self.ctx, self.qsa_q_buf, 0, 0);
-        metal.q4_metal_set_buf(self.ctx, self.qsa_gate_buf, 0, 1);
-        metal.q4_metal_set_buf(self.ctx, self.qsa_k_pool, kv_layer_off, 2);
-        metal.q4_metal_set_buf(self.ctx, self.qsa_v_pool, kv_layer_off, 3);
-        metal.q4_metal_set_buf(self.ctx, self.slot_ids_buf, 0, 4);
-        metal.q4_metal_set_buf(self.ctx, self.token_pos_buf, 0, 5);
-        metal.q4_metal_set_buf(self.ctx, self.block_tables, 0, 6);
-        metal.q4_metal_set_buf(self.ctx, self.qsa_sel_blks_buf, 0, 7);
-        metal.q4_metal_set_buf(self.ctx, self.qsa_sel_cnt_buf, 0, 8);
-        metal.q4_metal_set_buf(self.ctx, self.qsa_attn_buf, 0, 9);
-        metal.q4_metal_set_bytes(self.ctx, &p_attn, @sizeOf(metal.Q4QsaAttnParams), 10);
-        metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.qsa_attn, Arch.qsa_num_heads, M, 1, 128, 1, 1);
+        if (!is_batched and M >= 16 and is_dense_only) {
+            // Metal 4.0 NAX FlashAttention QSA Prefill (`16x32` tiled, register-resident O!)
+            metal.q4_metal_set_buf(self.ctx, self.qsa_q_buf, 0, 0);
+            metal.q4_metal_set_buf(self.ctx, self.qsa_gate_buf, 0, 1);
+            metal.q4_metal_set_buf(self.ctx, self.qsa_k_pool, kv_layer_off, 2);
+            metal.q4_metal_set_buf(self.ctx, self.qsa_v_pool, kv_layer_off, 3);
+            metal.q4_metal_set_buf(self.ctx, self.slot_ids_buf, 0, 4);
+            metal.q4_metal_set_buf(self.ctx, self.token_pos_buf, 0, 5);
+            metal.q4_metal_set_buf(self.ctx, self.block_tables, 0, 6);
+            metal.q4_metal_set_buf(self.ctx, self.qsa_attn_buf, 0, 7);
+            metal.q4_metal_set_bytes(self.ctx, &p_attn, @sizeOf(metal.Q4QsaAttnParams), 8);
+            metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.qsa_attn_nax_prefill, Arch.qsa_num_heads, (M + 15) / 16, 1, 128, 1, 1);
+        } else {
+            metal.q4_metal_set_buf(self.ctx, self.qsa_q_buf, 0, 0);
+            metal.q4_metal_set_buf(self.ctx, self.qsa_gate_buf, 0, 1);
+            metal.q4_metal_set_buf(self.ctx, self.qsa_k_pool, kv_layer_off, 2);
+            metal.q4_metal_set_buf(self.ctx, self.qsa_v_pool, kv_layer_off, 3);
+            metal.q4_metal_set_buf(self.ctx, self.slot_ids_buf, 0, 4);
+            metal.q4_metal_set_buf(self.ctx, self.token_pos_buf, 0, 5);
+            metal.q4_metal_set_buf(self.ctx, self.block_tables, 0, 6);
+            metal.q4_metal_set_buf(self.ctx, self.qsa_sel_blks_buf, 0, 7);
+            metal.q4_metal_set_buf(self.ctx, self.qsa_sel_cnt_buf, 0, 8);
+            metal.q4_metal_set_buf(self.ctx, self.qsa_attn_buf, 0, 9);
+            metal.q4_metal_set_bytes(self.ctx, &p_attn, @sizeOf(metal.Q4QsaAttnParams), 10);
+            metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.qsa_attn, Arch.qsa_num_heads, M, 1, 128, 1, 1);
+        }
 
         self.encodeQmm(self.qsa_attn_buf, 0, qsa.o_proj, self.sub_out_buf, 0, M);
     }
@@ -907,7 +930,16 @@ pub const Engine = struct {
             metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.moe_build_tiles, 1, 1, 1, 256, 1, 1);
 
             self.encodeXsum(self.sub_in_buf, 0, M, Arch.hidden_size);
+            // Pre-gather `x` & `xsum` into contiguous `moe_partial_out_buf` (aliased as `x_sorted`) & `moe_xsum_sorted_buf`
             metal.q4_metal_set_buf(self.ctx, self.sub_in_buf, 0, 0);
+            metal.q4_metal_set_buf(self.ctx, self.xsum_buf, 0, 1);
+            metal.q4_metal_set_buf(self.ctx, self.moe_sorted_rk_buf, 0, 2);
+            metal.q4_metal_set_buf(self.ctx, self.moe_partial_out_buf, 0, 3);
+            metal.q4_metal_set_buf(self.ctx, self.moe_xsum_sorted_buf, 0, 4);
+            metal.q4_metal_set_bytes(self.ctx, &p_moe, @sizeOf(metal.Q4MoeParams), 5);
+            metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.moe_gather_x, M * @as(u32, Arch.top_k), 1, 1, 256, 1, 1);
+
+            metal.q4_metal_set_buf(self.ctx, self.moe_partial_out_buf, 0, 0);
             metal.q4_metal_set_buf(self.ctx, self.moe_sorted_rk_buf, 0, 1);
             metal.q4_metal_set_buf(self.ctx, self.moe_tiles_buf, 0, 2);
             metal.q4_metal_set_buf(self.ctx, self.moe_tile_cnt_buf, 0, 3);
@@ -916,7 +948,7 @@ pub const Engine = struct {
             metal.q4_metal_set_buf(self.ctx, wb, @intCast(moe.w13.bi_off), 6);
             metal.q4_metal_set_buf(self.ctx, self.moe_act_buf, 0, 7);
             metal.q4_metal_set_bytes(self.ctx, &p_moe, @sizeOf(metal.Q4MoeParams), 8);
-            metal.q4_metal_set_buf(self.ctx, self.xsum_buf, 0, 9);
+            metal.q4_metal_set_buf(self.ctx, self.moe_xsum_sorted_buf, 0, 9);
             metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.moe_w13_nax, Arch.moe_intermediate_size / 32, dyn_tiles, 1, 128, 1, 1);
 
             self.encodeXsum(self.moe_act_buf, 0, M * @as(u32, Arch.top_k), Arch.moe_intermediate_size);
@@ -966,6 +998,7 @@ pub const Engine = struct {
         M: u32,
         single_slot: u32,
         is_batched: bool,
+        max_pos: u32,
         compute_logits_rows: u32, // 0 = none, 1 = last row only (prefill), M = all rows (decode batch)
     ) void {
         const m = &self.weights.manifest;
@@ -996,7 +1029,7 @@ pub const Engine = struct {
             if (desc.kind == .gdn) {
                 self.encodeGdnLayer(lw.gdn, desc.gdn_idx, M, single_slot, is_batched);
             } else {
-                self.encodeQsaLayer(lw.qsa, desc.qsa_idx, M);
+                self.encodeQsaLayer(lw.qsa, desc.qsa_idx, M, is_batched, max_pos);
             }
             self.encodeHyperConnInject(M);
 
@@ -1042,18 +1075,22 @@ pub const Engine = struct {
             const chunk = @min(tokens.len - offset, self.cfg.prefill_chunk);
             const is_last = (offset + chunk == tokens.len);
 
-            // CPU Host-PLE gather (`4 KiB/token` from zero-VRAM host `mmap`!)
             for (0..chunk) |i| {
-                const tok = tokens[offset + i];
-                tok_p[i] = tok;
+                tok_p[i] = tokens[offset + i];
                 sl_p[i] = slot_id;
                 pos_p[i] = slot.seq_len + @as(u32, @intCast(i));
-                const dst_row: *[Arch.ple_embed_dim]u16 = @ptrCast(ple_p + i * Arch.ple_embed_dim);
-                self.weights.ple_host.gatherTokenBf16(tok, &slot.ple_history, dst_row);
             }
+            // Multi-threaded CPU Host-PLE gather (`4 KiB/token` from zero-VRAM host `mmap`!)
+            try self.weights.ple_host.gatherBatchSeqBf16(
+                self.allocator,
+                tokens[offset .. offset + chunk],
+                &slot.ple_history,
+                ple_p,
+            );
+            const max_pos: u32 = slot.seq_len + @as(u32, @intCast(chunk)) - 1;
 
             metal.q4_metal_begin(self.ctx, 0);
-            self.encodeFullForward(@intCast(chunk), slot_id, false, if (is_last) 1 else 0);
+            self.encodeFullForward(@intCast(chunk), slot_id, false, max_pos, if (is_last) 1 else 0);
             total_ms += metal.q4_metal_commit_wait(self.ctx);
 
             slot.seq_len += @intCast(chunk);
@@ -1082,6 +1119,7 @@ pub const Engine = struct {
         const pos_p: [*]u32 = @ptrCast(@alignCast(metal.q4_metal_buf_ptr(self.token_pos_buf).?));
         const ple_p: [*]u16 = @ptrCast(@alignCast(metal.q4_metal_buf_ptr(self.ple_emb_buf).?));
 
+        var max_pos: u32 = 0;
         for (0..C) |i| {
             const sid = active_slots[i];
             const slot = &self.scheduler.slots[sid];
@@ -1094,12 +1132,13 @@ pub const Engine = struct {
             tok_p[i] = tok;
             sl_p[i] = sid;
             pos_p[i] = slot.seq_len;
+            if (slot.seq_len > max_pos) max_pos = slot.seq_len;
             const dst_row: *[Arch.ple_embed_dim]u16 = @ptrCast(ple_p + i * Arch.ple_embed_dim);
             self.weights.ple_host.gatherTokenBf16(tok, &slot.ple_history, dst_row);
         }
 
         metal.q4_metal_begin(self.ctx, 0);
-        self.encodeFullForward(@intCast(C), 0, true, @intCast(C));
+        self.encodeFullForward(@intCast(C), 0, true, max_pos, @intCast(C));
         const gpu_ms = metal.q4_metal_commit_wait(self.ctx);
 
         const arg_p: [*]const u32 = @ptrCast(@alignCast(metal.q4_metal_buf_ptr(self.argmax_buf).?));
@@ -1151,28 +1190,35 @@ pub const Engine = struct {
 
         // Measure Host-PLE CPU gather
         var hist = ple_mod.PleTokenHistory{};
-        const t0 = monotonicNs();
         for (0..rows) |i| {
             const tok: u32 = @intCast(100 + (i * 37) % 50000);
             tok_p[i] = tok;
             sl_p[i] = if (is_batched) @intCast(i) else 0;
             pos_p[i] = if (is_batched) (effective_ctx - 1) else (effective_ctx - rows + @as(u32, @intCast(i)));
-            const dst_row: *[Arch.ple_embed_dim]u16 = @ptrCast(ple_p + i * Arch.ple_embed_dim);
-            if (is_batched) hist.reset();
-            self.weights.ple_host.gatherTokenBf16(tok, &hist, dst_row);
+        }
+        const t0 = monotonicNs();
+        if (!is_batched and rows >= 32) {
+            try self.weights.ple_host.gatherBatchSeqBf16(self.allocator, tok_p[0..rows], &hist, ple_p);
+        } else {
+            for (0..rows) |i| {
+                const dst_row: *[Arch.ple_embed_dim]u16 = @ptrCast(ple_p + i * Arch.ple_embed_dim);
+                if (is_batched) hist.reset();
+                self.weights.ple_host.gatherTokenBf16(tok_p[i], &hist, dst_row);
+            }
         }
         const t1 = monotonicNs();
 
         var out = ProfileBreakdown{};
         out.ple_cpu_ms = @as(f64, @floatFromInt(t1 - t0)) / 1_000_000.0;
 
+        const max_pos: u32 = effective_ctx - 1;
         const logits_rows: u32 = if (is_batched) rows else 1;
 
         // Warmup + 3 timed single-CB runs (take median)
         var cb_times: [3]f64 = undefined;
         for (0..4) |it| {
             metal.q4_metal_begin(self.ctx, 0);
-            self.encodeFullForward(rows, 0, is_batched, logits_rows);
+            self.encodeFullForward(rows, 0, is_batched, max_pos, logits_rows);
             const ms = metal.q4_metal_commit_wait(self.ctx);
             if (it > 0) cb_times[it - 1] = ms;
         }
@@ -1376,14 +1422,17 @@ pub const Engine = struct {
                 metal.q4_metal_set_bytes(self.ctx, &p_idx, @sizeOf(metal.Q4QsaIdxParams), 5);
                 metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.qsa_idx2, rows, 1, 1, 32, 1, 1);
 
-                metal.q4_metal_set_buf(self.ctx, self.qsa_qidx_buf, 0, 0);
-                metal.q4_metal_set_buf(self.ctx, self.qsa_idx_blk_k, idx_blk_off, 1);
-                metal.q4_metal_set_buf(self.ctx, self.qsa_sel_blks_buf, 0, 2);
-                metal.q4_metal_set_buf(self.ctx, self.qsa_sel_cnt_buf, 0, 3);
-                metal.q4_metal_set_buf(self.ctx, self.slot_ids_buf, 0, 4);
-                metal.q4_metal_set_buf(self.ctx, self.token_pos_buf, 0, 5);
-                metal.q4_metal_set_bytes(self.ctx, &p_idx, @sizeOf(metal.Q4QsaIdxParams), 6);
-                metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.qsa_idx3, rows, 1, 1, 256, 1, 1);
+                const is_dense_only = (max_pos + 1 <= Arch.indexer_budget);
+                if (!is_dense_only) {
+                    metal.q4_metal_set_buf(self.ctx, self.qsa_qidx_buf, 0, 0);
+                    metal.q4_metal_set_buf(self.ctx, self.qsa_idx_blk_k, idx_blk_off, 1);
+                    metal.q4_metal_set_buf(self.ctx, self.qsa_sel_blks_buf, 0, 2);
+                    metal.q4_metal_set_buf(self.ctx, self.qsa_sel_cnt_buf, 0, 3);
+                    metal.q4_metal_set_buf(self.ctx, self.slot_ids_buf, 0, 4);
+                    metal.q4_metal_set_buf(self.ctx, self.token_pos_buf, 0, 5);
+                    metal.q4_metal_set_bytes(self.ctx, &p_idx, @sizeOf(metal.Q4QsaIdxParams), 6);
+                    metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.qsa_idx3, rows, 1, 1, 256, 1, 1);
+                }
 
                 const p_attn = metal.Q4QsaAttnParams{
                     .n_tokens = rows,
@@ -1396,20 +1445,33 @@ pub const Engine = struct {
                     .max_sel_blocks = Arch.indexer_block_topk + 1,
                     .token_budget = Arch.indexer_budget,
                     .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(Arch.qsa_head_dim))),
-                    .flags = if (self.cfg.exec_mode == .bit_locked) 1 else 0,
+                    .flags = (@as(u32, if (self.cfg.exec_mode == .bit_locked) 1 else 0)) | (@as(u32, if (is_dense_only) 2 else 0)),
                 };
-                metal.q4_metal_set_buf(self.ctx, self.qsa_q_buf, 0, 0);
-                metal.q4_metal_set_buf(self.ctx, self.qsa_gate_buf, 0, 1);
-                metal.q4_metal_set_buf(self.ctx, self.qsa_k_pool, kv_layer_off, 2);
-                metal.q4_metal_set_buf(self.ctx, self.qsa_v_pool, kv_layer_off, 3);
-                metal.q4_metal_set_buf(self.ctx, self.slot_ids_buf, 0, 4);
-                metal.q4_metal_set_buf(self.ctx, self.token_pos_buf, 0, 5);
-                metal.q4_metal_set_buf(self.ctx, self.block_tables, 0, 6);
-                metal.q4_metal_set_buf(self.ctx, self.qsa_sel_blks_buf, 0, 7);
-                metal.q4_metal_set_buf(self.ctx, self.qsa_sel_cnt_buf, 0, 8);
-                metal.q4_metal_set_buf(self.ctx, self.qsa_attn_buf, 0, 9);
-                metal.q4_metal_set_bytes(self.ctx, &p_attn, @sizeOf(metal.Q4QsaAttnParams), 10);
-                metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.qsa_attn, Arch.qsa_num_heads, rows, 1, 128, 1, 1);
+                if (!is_batched and rows >= 16 and is_dense_only) {
+                    metal.q4_metal_set_buf(self.ctx, self.qsa_q_buf, 0, 0);
+                    metal.q4_metal_set_buf(self.ctx, self.qsa_gate_buf, 0, 1);
+                    metal.q4_metal_set_buf(self.ctx, self.qsa_k_pool, kv_layer_off, 2);
+                    metal.q4_metal_set_buf(self.ctx, self.qsa_v_pool, kv_layer_off, 3);
+                    metal.q4_metal_set_buf(self.ctx, self.slot_ids_buf, 0, 4);
+                    metal.q4_metal_set_buf(self.ctx, self.token_pos_buf, 0, 5);
+                    metal.q4_metal_set_buf(self.ctx, self.block_tables, 0, 6);
+                    metal.q4_metal_set_buf(self.ctx, self.qsa_attn_buf, 0, 7);
+                    metal.q4_metal_set_bytes(self.ctx, &p_attn, @sizeOf(metal.Q4QsaAttnParams), 8);
+                    metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.qsa_attn_nax_prefill, Arch.qsa_num_heads, (rows + 15) / 16, 1, 128, 1, 1);
+                } else {
+                    metal.q4_metal_set_buf(self.ctx, self.qsa_q_buf, 0, 0);
+                    metal.q4_metal_set_buf(self.ctx, self.qsa_gate_buf, 0, 1);
+                    metal.q4_metal_set_buf(self.ctx, self.qsa_k_pool, kv_layer_off, 2);
+                    metal.q4_metal_set_buf(self.ctx, self.qsa_v_pool, kv_layer_off, 3);
+                    metal.q4_metal_set_buf(self.ctx, self.slot_ids_buf, 0, 4);
+                    metal.q4_metal_set_buf(self.ctx, self.token_pos_buf, 0, 5);
+                    metal.q4_metal_set_buf(self.ctx, self.block_tables, 0, 6);
+                    metal.q4_metal_set_buf(self.ctx, self.qsa_sel_blks_buf, 0, 7);
+                    metal.q4_metal_set_buf(self.ctx, self.qsa_sel_cnt_buf, 0, 8);
+                    metal.q4_metal_set_buf(self.ctx, self.qsa_attn_buf, 0, 9);
+                    metal.q4_metal_set_bytes(self.ctx, &p_attn, @sizeOf(metal.Q4QsaAttnParams), 10);
+                    metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.qsa_attn, Arch.qsa_num_heads, rows, 1, 128, 1, 1);
+                }
                 out.qsa_attn_ms += metal.q4_metal_commit_wait(self.ctx);
 
                 metal.q4_metal_begin(self.ctx, 0);
@@ -1491,6 +1553,14 @@ pub const Engine = struct {
 
                 self.encodeXsum(self.sub_in_buf, 0, rows, Arch.hidden_size);
                 metal.q4_metal_set_buf(self.ctx, self.sub_in_buf, 0, 0);
+                metal.q4_metal_set_buf(self.ctx, self.xsum_buf, 0, 1);
+                metal.q4_metal_set_buf(self.ctx, self.moe_sorted_rk_buf, 0, 2);
+                metal.q4_metal_set_buf(self.ctx, self.moe_partial_out_buf, 0, 3);
+                metal.q4_metal_set_buf(self.ctx, self.moe_xsum_sorted_buf, 0, 4);
+                metal.q4_metal_set_bytes(self.ctx, &p_moe, @sizeOf(metal.Q4MoeParams), 5);
+                metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.moe_gather_x, rows * @as(u32, Arch.top_k), 1, 1, 256, 1, 1);
+
+                metal.q4_metal_set_buf(self.ctx, self.moe_partial_out_buf, 0, 0);
                 metal.q4_metal_set_buf(self.ctx, self.moe_sorted_rk_buf, 0, 1);
                 metal.q4_metal_set_buf(self.ctx, self.moe_tiles_buf, 0, 2);
                 metal.q4_metal_set_buf(self.ctx, self.moe_tile_cnt_buf, 0, 3);
@@ -1499,7 +1569,7 @@ pub const Engine = struct {
                 metal.q4_metal_set_buf(self.ctx, wb, @intCast(moe.w13.bi_off), 6);
                 metal.q4_metal_set_buf(self.ctx, self.moe_act_buf, 0, 7);
                 metal.q4_metal_set_bytes(self.ctx, &p_moe, @sizeOf(metal.Q4MoeParams), 8);
-                metal.q4_metal_set_buf(self.ctx, self.xsum_buf, 0, 9);
+                metal.q4_metal_set_buf(self.ctx, self.moe_xsum_sorted_buf, 0, 9);
                 metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.moe_w13_nax, Arch.moe_intermediate_size / 32, dyn_tiles, 1, 128, 1, 1);
                 out.moe_w13_ms += metal.q4_metal_commit_wait(self.ctx);
 

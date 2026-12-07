@@ -12,10 +12,12 @@ const ple_layer_prime: u64 = 10007;
 
 const PROT_READ: c_int = 0x01;
 const MAP_PRIVATE: c_int = 0x0002;
+const MADV_RANDOM: c_int = 1;
 const MAP_FAILED_ADDR: usize = std.math.maxInt(usize);
 
 extern "c" fn mmap(addr: ?*anyopaque, len: usize, prot: c_int, flags: c_int, fd: c_int, offset: i64) ?*anyopaque;
 extern "c" fn munmap(addr: *anyopaque, len: usize) c_int;
+extern "c" fn madvise(addr: *anyopaque, len: usize, advice: c_int) c_int;
 
 inline fn bf16ToF32(h: u16) f32 {
     return @bitCast(@as(u32, h) << 16);
@@ -307,6 +309,8 @@ pub const HostPleTable = struct {
         const len: usize = @intCast(sh.file_size);
         const mapped = mmap(null, len, PROT_READ, MAP_PRIVATE, fd, 0) orelse return error.MmapFailed;
         if (@intFromPtr(mapped) == MAP_FAILED_ADDR) return error.MmapFailed;
+        // Disable macOS speculative sequential read-ahead on random 64-byte PLE hash lookups!
+        _ = madvise(mapped, len, MADV_RANDOM);
 
         const idx = self.mapped_files.items.len;
         try self.mapped_files.append(self.allocator, .{
@@ -329,14 +333,11 @@ pub const HostPleTable = struct {
 
     /// Gather & dequantize one token's `16 x 128 = 2,048` BF16 PLE embedding directly from host `mmap`
     /// into `dst_bf16[0..2048]` (`4 KiB`) — zero GPU VRAM used for the 11.9–38.1 GiB table!
-    pub fn gatherTokenBf16(
+    pub fn gatherHeadRowsBf16(
         self: *const HostPleTable,
-        tok: u32,
-        history: *PleTokenHistory,
+        head_rows: *const [Arch.ple_num_heads]u64,
         dst_bf16: *[Arch.ple_embed_dim]u16,
     ) void {
-        var head_rows: [Arch.ple_num_heads]u64 = undefined;
-        self.hasher.hashStep(tok, history, &head_rows);
         const ws = self.weight_scale;
 
         for (0..Arch.ple_num_heads) |h| {
@@ -355,7 +356,6 @@ pub const HostPleTable = struct {
                     }
                 }
             } else {
-                // Affine Q4 gs=32: 128 dims = 64 bytes packed (16 u32) + 4 bf16 scales + 4 bf16 biases!
                 const w_row_off: usize = @intCast(loc.local_row * 64);
                 const sb_row_off: usize = @intCast(loc.local_row * 4);
                 const w_bytes = view.weight_ptr + w_row_off;
@@ -377,6 +377,67 @@ pub const HostPleTable = struct {
                 }
             }
         }
+    }
+
+    pub fn gatherTokenBf16(
+        self: *const HostPleTable,
+        tok: u32,
+        history: *PleTokenHistory,
+        dst_bf16: *[Arch.ple_embed_dim]u16,
+    ) void {
+        var head_rows: [Arch.ple_num_heads]u64 = undefined;
+        self.hasher.hashStep(tok, history, &head_rows);
+        self.gatherHeadRowsBf16(&head_rows, dst_bf16);
+    }
+
+    /// Multi-threaded Host-PLE gather for prefill chunks (`tokens.len >= 32`):
+    /// Sequentially computes n-gram hashes (< 0.01 ms), then fans out mmap row lookups & Q4 dequant across CPU cores!
+    pub fn gatherBatchSeqBf16(
+        self: *const HostPleTable,
+        allocator: std.mem.Allocator,
+        tokens: []const u32,
+        history: *PleTokenHistory,
+        dst_base: [*]u16,
+    ) !void {
+        if (tokens.len < 32) {
+            for (tokens, 0..) |tok, i| {
+                const dst_row: *[Arch.ple_embed_dim]u16 = @ptrCast(dst_base + i * Arch.ple_embed_dim);
+                self.gatherTokenBf16(tok, history, dst_row);
+            }
+            return;
+        }
+
+        const all_rows = try allocator.alloc([Arch.ple_num_heads]u64, tokens.len);
+        defer allocator.free(all_rows);
+        for (tokens, 0..) |tok, i| {
+            self.hasher.hashStep(tok, history, &all_rows[i]);
+        }
+
+        const n_threads: usize = @min(@as(usize, 12), tokens.len / 16);
+        const Worker = struct {
+            fn run(tbl: *const HostPleTable, rows: []const [Arch.ple_num_heads]u64, dst: [*]u16, start: usize, end: usize) void {
+                for (start..end) |i| {
+                    const dst_row: *[Arch.ple_embed_dim]u16 = @ptrCast(dst + i * Arch.ple_embed_dim);
+                    tbl.gatherHeadRowsBf16(&rows[i], dst_row);
+                }
+            }
+        };
+
+        var threads: [12]std.Thread = undefined;
+        var spawned: usize = 0;
+        const per = (tokens.len + n_threads - 1) / n_threads;
+        for (0..n_threads) |t| {
+            const s = t * per;
+            if (s >= tokens.len) break;
+            const e = @min(tokens.len, s + per);
+            if (t + 1 == n_threads or e == tokens.len) {
+                Worker.run(self, all_rows, dst_base, s, e);
+            } else {
+                threads[spawned] = try std.Thread.spawn(.{}, Worker.run, .{ self, all_rows, dst_base, s, e });
+                spawned += 1;
+            }
+        }
+        for (threads[0..spawned]) |th| th.join();
     }
 };
 

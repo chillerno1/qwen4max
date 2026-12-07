@@ -136,6 +136,51 @@ pub const PrefixStateCache = struct {
         return best_idx;
     }
 
+    /// Pick an existing entry index to replace in-place (or evict if full):
+    /// 1. If a strict prefix of `tokens` exists (same conversation advancing to a longer turn) and either
+    ///    it is an incremental extension (`prefix_len * 2 >= tokens.len`) or the cache is at capacity,
+    ///    supersede that longest strict-prefix entry in-place so busy multi-turn agents occupy 1 slot
+    ///    each and never evict sleeping concurrent conversations!
+    /// 2. Otherwise, if at capacity, evict the global LRU entry.
+    pub fn chooseVictimIndex(
+        entries: []const PrefixEntry,
+        max_entries: usize,
+        tokens: []const u32,
+        kv_mode: specs.KvCacheMode,
+        has_dflash: bool,
+        has_mtp: bool,
+    ) ?usize {
+        var best_prefix_idx: ?usize = null;
+        var best_prefix_len: usize = 0;
+        for (entries, 0..) |*e, idx| {
+            if (e.kv_mode != kv_mode) continue;
+            if (e.has_dflash != has_dflash or e.has_mtp != has_mtp) continue;
+            if (e.tokens.len >= tokens.len) continue;
+            if (e.tokens.len <= best_prefix_len) continue;
+            if (std.mem.eql(u32, e.tokens, tokens[0..e.tokens.len])) {
+                best_prefix_len = e.tokens.len;
+                best_prefix_idx = idx;
+            }
+        }
+        if (best_prefix_idx) |pi| {
+            if (best_prefix_len * 2 >= tokens.len or entries.len >= max_entries) {
+                return pi;
+            }
+        }
+        if (entries.len >= max_entries and entries.len > 0) {
+            var victim: usize = 0;
+            var min_tick = entries[0].last_used_tick;
+            for (entries[1..], 1..) |*e, idx| {
+                if (e.last_used_tick < min_tick) {
+                    min_tick = e.last_used_tick;
+                    victim = idx;
+                }
+            }
+            return victim;
+        }
+        return null;
+    }
+
     /// Snapshot the full state of `slot_id` (at `seq_len == tokens.len`) into the LRU cache.
     pub fn saveFromSlot(
         self: *PrefixStateCache,
@@ -161,16 +206,10 @@ pub const PrefixStateCache = struct {
         // Flush pending speculative rollback / DFlash2 context so bank 0 is exact
         eng.flushPendingSpec(slot_id);
 
-        // Evict LRU entry if at capacity
-        if (self.entries.items.len >= self.max_entries) {
-            var victim: usize = 0;
-            var min_tick = self.entries.items[0].last_used_tick;
-            for (self.entries.items[1..], 1..) |*e, idx| {
-                if (e.last_used_tick < min_tick) {
-                    min_tick = e.last_used_tick;
-                    victim = idx;
-                }
-            }
+        // Supersede same-conversation strict prefix in-place or evict LRU entry if at capacity
+        const will_have_dflash = (eng.dflash2 != null);
+        const will_have_mtp = (eng.mtp != null and last_target_hc_row != null);
+        if (chooseVictimIndex(self.entries.items, self.max_entries, tokens, eng.cfg.kv_mode, will_have_dflash, will_have_mtp)) |victim| {
             self.entries.items[victim].deinit(self.allocator);
             _ = self.entries.swapRemove(victim);
         }
@@ -439,3 +478,69 @@ pub const PrefixStateCache = struct {
         };
     }
 };
+
+test "PrefixStateCache supersedes same-conversation strict prefixes without evicting sleeping agents" {
+    const allocator = std.testing.allocator;
+    var entries: std.ArrayList(PrefixEntry) = .empty;
+    defer {
+        for (entries.items) |*e| allocator.free(e.tokens);
+        entries.deinit(allocator);
+    }
+
+    const makeDummy = struct {
+        fn mk(alloc: std.mem.Allocator, toks: []const u32, tick: u64) !PrefixEntry {
+            return .{
+                .tokens = try alloc.dupe(u32, toks),
+                .next_token = 0,
+                .kv_mode = .q8,
+                .last_used_tick = tick,
+                .gdn_ssm = &.{},
+                .gdn_conv = &.{},
+                .ple_conv = &.{},
+                .ple_history = .{},
+                .num_kv_blocks = 0,
+                .qsa_k = &.{},
+                .qsa_v = &.{},
+                .qsa_idx_raw = &.{},
+                .qsa_idx_blk = &.{},
+                .has_dflash = true,
+            };
+        }
+    }.mk;
+
+    // 4-slot cache: sleeping parent (agent 0) + 3 active sub-agents (agents 1..3)
+    const max_entries: usize = 4;
+    var tick: u64 = 1;
+    try entries.append(allocator, try makeDummy(allocator, &.{ 10, 11, 12, 13, 14, 15, 16, 17, 18, 19 }, tick));
+    tick += 1;
+
+    var agent_seqs: [3]std.ArrayList(u32) = .{ .empty, .empty, .empty };
+    defer for (&agent_seqs) |*s| s.deinit(allocator);
+    for (0..3) |a| {
+        for (0..10) |k| try agent_seqs[a].append(allocator, @intCast((a + 1) * 1000 + k));
+        try entries.append(allocator, try makeDummy(allocator, agent_seqs[a].items, tick));
+        tick += 1;
+    }
+
+    // Advance all 3 sub-agents by 20 turns each (60 saves total inside a 4-slot cache!)
+    for (0..20) |turn| {
+        for (0..3) |a| {
+            try agent_seqs[a].append(allocator, @intCast(50_000 + turn * 10 + a));
+            try agent_seqs[a].append(allocator, @intCast(60_000 + turn * 10 + a));
+            if (PrefixStateCache.chooseVictimIndex(entries.items, max_entries, agent_seqs[a].items, .q8, true, false)) |v| {
+                allocator.free(entries.items[v].tokens);
+                _ = entries.swapRemove(v);
+            }
+            try entries.append(allocator, try makeDummy(allocator, agent_seqs[a].items, tick));
+            tick += 1;
+        }
+    }
+
+    // Cache stays at 4 entries AND sleeping parent (token 10..19) is STILL intact!
+    try std.testing.expectEqual(@as(usize, 4), entries.items.len);
+    var found_parent = false;
+    for (entries.items) |*e| {
+        if (e.tokens.len == 10 and e.tokens[0] == 10 and e.tokens[9] == 19) found_parent = true;
+    }
+    try std.testing.expect(found_parent);
+}
